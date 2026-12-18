@@ -21,7 +21,7 @@ David agreed with every recommendation below on 2026-12-18.
    Claude accounts), `claude-b` (personal Pro), and `gpt-a` and `gpt-b`
    (ARES ChatGPT Business). David confirmed on 2026-12-18 that
    `claude-a` and `claude-c` are seats in the same ARES Team org, both on
-   the Premium seat type. Team limits are per member, so the two seats
+   the Premium seat type, the Team seat that includes Claude Code. Team limits are per member, so the two seats
    don't pool, and Rosie tracks each one separately. Section 9 suggests
    a short note to the ARES admin.
 3. **Free resets.** Rosie works out the best moment and tells David on
@@ -439,6 +439,14 @@ Port and trim (copy the logic, not the module):
   `codex_rate_limits` (2279), `codex_credits` (2229), `codex_free_resets`
   (2239), `refresh_quota` (2369). The Claude read uses the undocumented
   `/api/oauth/usage` endpoint, so keep it isolated and tolerant of change.
+  CodexBar (section 16.3) reads the same endpoints and tracks their
+  changes closely, so Rosie uses its docs as the reference when a read
+  breaks, and copies three of its habits: keep the last good reading
+  (with its time) through network errors, hold a sudden weekly reset as
+  suspicious until a second read confirms it, and back off failed reads
+  from 15 minutes up to 4 hours. Rosie also adds its reminders for
+  expiring Codex free resets, 1 day and 1 hour before expiry, to the
+  free-reset advice.
 - Limit logic: `thresholds` (2601), `reserve` (2611), `headroom_score`
   (2830), `hit_limit` (1785), `park_if_limited` (9134).
 - Account plumbing: `account_env` (3674), login checks, setup-token
@@ -618,6 +626,7 @@ section 4; it changes what a few modules look like inside.
 |---|---|---|
 | **claudexor** (MIT, 547 stars) | Per-account credential profiles, rotates only on a typed vendor limit signal, never resumes a session on another account, hands off with a continuation packet. | **Already the model** for Rosie's park-and-hand-off rule (section 6). |
 | **claw-orchestrator** (MIT, 672 stars, read) | Persistent sessions on many engines behind one API; Claude sessions rotate across accounts at a usage limit; a run is "verified" only when checks the agent didn't write pass, and editing those tests refutes it; per-turn ledger with model, tokens and CLI version. | **Borrow the verification rule**: Rosie's done-check runs the repo's own tests from the base branch's copy, and a diff that edits them needs the reviewer's explicit OK. Too large (swarms, delegation, many engines) to adopt whole. |
+| **CodexBar** (steipete, MIT, read) | Menu-bar app for macOS plus a Qt app and a CLI for Linux (ARM64 builds exist) that shows usage and reset times for 119 providers. For Claude it reads `/api/oauth/usage` with Claude Code's login (and claude.ai cookies, or a PTY session, as fallbacks); for Codex it reads `backend-api/wham/usage` with `auth.json`, or `codex app-server`; it also lists Codex reset credits with their expiry dates. `codexbar usage --format json` prints it all. | **Reference, not a dependency.** agentd already makes the same zero-token reads in about 150 lines of Python, so Rosie keeps those and borrows CodexBar's endpoint notes and its error handling (section 11). Running its Swift CLI on the Spark for five accounts would add a large binary to do what Rosie already does. Worth running on David's Mac as a personal menu-bar view if he wants one. |
 | **ccswap**, **CodexCLI-Rotate** (inferred) | Switch which login a CLI uses, by hand or on a limit. | Rosie does this with `CLAUDE_CONFIG_DIR` / `CODEX_HOME`, which is simpler. |
 | **magpie** (read), **teamclaude**, **claude-rotate** (inferred) | Local gateways that pool subscriptions behind one endpoint, run one vendor's agent on another vendor's plan, and fail over between accounts mid-request. | **Avoid.** Routing subscription logins through a proxy or into another vendor's agent is what section 9 rules out. |
 
