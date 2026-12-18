@@ -86,8 +86,7 @@ Non-goals:
 
 - No auto-merge. David merges.
 - No paid API keys, no token proxy, no pooling of credentials (section 9).
-  The one key is OpenRouter's, limited to free models with a $0 credit
-  limit (section 7).
+  The one key is OpenRouter's, used only for free models (section 7).
 - No ops work (backups, Ghost, site deploys, Kuma). Those move out of the
   coding harness (section 11).
 - No Open WebUI / local-model front end for now. Back burner, section 13.
@@ -367,9 +366,10 @@ def pick_coder(accounts, est):
   NVIDIA logs prompts to its free Nemotron endpoints to improve its
   products and asks for no confidential data, so Rosie uses OpenRouter
   only for repos marked `public` in its config and never sends env files
-  or secrets. The account holds a $10 balance, so the key
-  gets a $0 credit limit and Rosie calls only `:free` model ids; a
-  mistyped model id then fails instead of spending the balance. Model ids change, so the
+  or secrets. David chose to use his one existing key
+  (decided 2026-12-18). The account holds a $10 balance, so Rosie
+  refuses any model id that doesn't end in `:free`; at worst a bug
+  could spend that $10. Model ids change, so the
   list lives in config, not code.
 - **`/simplify`.** Claude Code has it built in. Codex has no equivalent:
   its `/review` looks for bugs and missing tests, not simplification.
@@ -471,8 +471,7 @@ Drop:
   paid credits for code reviews turned off, so a used-up allowance
   stops reviews instead of charging.
 - Install `claude-rc.service` so Remote Control survives reboot.
-- Make an OpenRouter key for Rosie with a $0 credit limit, and store it
-  on the Spark for user `agent`.
+- Store David's OpenRouter key on the Spark for user `agent`.
 - Spend the two Codex free resets before 12/25 (agentd can do the coding).
 - Ask the ARES admin the seat questions in section 1.
 - Record a baseline from agentd's usage and outcomes for 10 recent tasks.
