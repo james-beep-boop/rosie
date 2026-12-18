@@ -145,22 +145,25 @@ predictions to beat.
 | `lifecycle.py` | Task state machine, event log, reboot recovery (the core loop) | 350 |
 | `github.py` | Issues, branches, draft PRs, checks, comments via `gh api` | 200 |
 | `review.py` | Review request, findings JSON, ledger, disputes, triage hand-off | 200 |
-| `telegram.py` | Questions with buttons, owner-only, outbox, status | 250 |
+| `telegram.py` | Questions with buttons, owner-only, outbox | 250 |
+| `reports.py` | `/status`, `/quota` and the 6 AM morning report, ported with the same layout (section 10a) | 500 |
 | `local_llm.py` | Optional Qwen4 calls (summaries, provisional review) | 80 |
 | `metrics.py` | Per-task records and weekly report | 70 |
 | `cli.py` | `rosie run/status/pause/resume/answer` | 150 |
-| **Code total** | | **~2,200** |
+| **Code total** | | **~2,700** |
 | Tests | Unit tests for scheduler and parsers, one fake-CLI end-to-end test | ~1,200 |
 | Prompts | planner, coder, reviewer, triage, simplify (Markdown) | ~250 |
 | systemd units, config example | | ~100 |
 
-Hard cap: 2,500 lines of code. No file over 500 lines without a written
+Hard cap: 3,000 lines of code. No file over 500 lines without a written
 reason. For scale, agentd is 20,387 lines of code plus 29,643 of tests,
 so Rosie is roughly a tenth.
 
 This corrects the earlier rough figure of 1,500–2,500 lines including
-tests: the code alone is about 2,200, and with tests the total is about
-3,400. The core loop (`lifecycle.py`) is about 350.
+tests: the code alone is about 2,700, and with tests the total is about
+4,000. The core loop (`lifecycle.py`) is about 350. About 500 of the code
+is keeping `/status`, `/quota` and the morning report looking exactly as
+they do now.
 
 The Phase 1 slice (section 12) is about 1,200 lines of code.
 
@@ -399,6 +402,9 @@ Port and trim (copy the logic, not the module):
   (2830), `hit_limit` (1785), `park_if_limited` (9134).
 - Account plumbing: `account_env` (3674), login checks, setup-token
   handling, token stripping, the `agent` user isolation.
+- `/status`, `/quota` and the morning report layouts (agentd's
+  `phone_status_text`, `quota_table`, `quota_text`, `digest_text` and
+  their helpers), ported so they look the same (section 10a).
 - Telegram outbox, buttons and owner-only check; the `beep-boop-agent`
   bot account; the `approved` label gate.
 - systemd units, Rock watchdog, Kuma, `usage.jsonl` reporting, `/models`
@@ -425,7 +431,7 @@ Drop:
 - Ask the ARES admin the seat questions in section 1.
 - Record a baseline from agentd's usage and outcomes for 10 recent tasks.
 
-**Phase 1, the smallest useful slice (~1,200 lines).**
+**Phase 1, the smallest useful slice (~1,200 lines).** `/status` and `/quota` come over in Phase 2 and the morning report in Phase 3; agentd keeps sending them until then.
 `rosie run <issue>` as a one-shot command: quota pick, one coder session
 with real checks, draft PR, local cross-vendor P0/P1 review with the
 ledger, one reply exchange, Telegram notice. Runs beside agentd on issues
@@ -441,6 +447,39 @@ Qwen4 roles, metrics report, Astra trial.
 
 Each phase ends with David's review of a few real tasks before the next
 starts.
+
+## 10a. Front ends David keeps
+
+**Claude Code Projects.** The Projects view in the Claude desktop and
+phone apps (a project with threads under it, archived when done) is
+Anthropic's own feature, not agentd's, so it stays exactly as it is.
+Projects run on one Claude account (the one signed in, normally
+claude-b) and draw on that plan quickly. A project's thread can also run
+on the Spark through Remote Control, using what is installed there, which
+`claude-rc.service` (section 10) keeps available.
+
+Rosie mirrors the same shape for queued work across all five accounts: a
+GitHub parent issue is the project and its sub-issues are the tasks
+(GitHub supports sub-issues natively). `/status` groups tasks under their
+parent, and closing the parent retires the project.
+
+**Telegram `/status`, `/quota` and the 6 AM morning report.** These are
+agentd's code, not Telegram features: Telegram only delivers the text,
+buttons and command menu. In agentd they are about 370 lines (`/status`),
+140 (`/quota`) and 1,300 (morning report). Rosie ports the layout code so
+the messages look the same, and keeps the 6 AM time. The report's ops
+parts (Uptime Kuma, disk, backups, tag audits) stay with the ops scripts
+in section 11, which can post their own lines into the same morning
+message. Parts that belong to agentd's old loop, such as sweeps and round
+counts, drop out.
+
+**Remote Control on several devices.** One Remote Control server on the
+Spark serves every device signed in to the same Claude account: the Claude
+app on the phone, the desktop app on the Mac mini and the laptop, and
+claude.ai/code in a browser on the Rock 5B. The conversation stays in sync
+across all connected devices. Server mode runs up to 32 sessions at once,
+and `--spawn worktree` gives each new session its own git worktree so
+they don't edit the same files.
 
 ## 13. Back burner
 
