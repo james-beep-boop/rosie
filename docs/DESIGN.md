@@ -16,10 +16,12 @@ David agreed with every recommendation below on 2026-12-18.
 1. **Where the loop runs.** Rosie drives the CLIs locally on the Spark,
    so tests run on the real machine and every account's usage comes from
    its plan. Vendor cloud agents (Claude auto-fix, Codex cloud) are
-   add-ons, not the engine. See section 8.
+   add-ons, not the engine. David confirmed on 2026-12-18 that running
+   the loop on the Spark is essential. See section 8.
 2. **Accounts.** Five: `claude-a` and `claude-c` (David's two ARES
    Claude accounts), `claude-b` (personal Pro), and `gpt-a` and `gpt-b`
-   (ARES ChatGPT Business). David confirmed on 2026-12-18 that
+   (ARES ChatGPT Business, nonprofit seats at about $8 to $10 a month,
+   both in the same ARES workspace). David confirmed on 2026-12-18 that
    `claude-a` and `claude-c` are seats in the same ARES Team org, both
    on the nonprofit Team Standard seat (under $20 each; Anthropic lists
    nonprofit Team Standard at $8 a seat). Standard includes Claude Code,
@@ -32,12 +34,13 @@ David agreed with every recommendation below on 2026-12-18.
    the Codex accounts rarely run low, while the Claude ones run out
    sooner. Section 9 suggests a short note
    to the ARES admin.
-3. **Free resets.** Rosie works out the best moment and tells David on
-   Telegram, and he presses Redeem (`/usage` in the Codex CLI). There is
+3. **Free resets.** Rosie tells David on Telegram when a reset is
+   available and when it is best to use it. He redeems it himself
+   (`/usage` in the Codex CLI), so Rosie needs no Redeem button. There is
    no documented way to redeem headlessly, and spending a reset is a
    one-way step. The two Codex resets expire 12/25, so coding runs on
    Codex this week.
-4. **Telegram.** A new bot for Rosie while it runs beside agentd,
+4. **Telegram.** A new bot for Rosie (David agreed 2026-12-18) while it runs beside agentd,
    because two programs polling one bot steal each other's messages.
    Merge later if wanted.
 5. **Findings ledger.** Rosie's database, mirrored as one sticky comment
@@ -587,6 +590,7 @@ Confirmed means read in current vendor docs on 2026-12-17/18.
 | Team usage limits are per member | Confirmed | Claude Code docs |
 | Team Standard includes Claude Code at about 1.25x Pro per 5-hour session plus a weekly cap; Premium is 6.25x; nonprofit Team Standard is $8 a seat | Confirmed | [Team plan](https://support.claude.com/en/articles/9266767-what-is-the-claude-team-plan), [Premium seats](https://support.claude.com/en/articles/12004354-how-to-purchase-and-manage-premium-seats), [Claude for Nonprofits](https://claude.com/nonprofits) |
 | ARES `claude-a` and `claude-c` are nonprofit Team Standard seats | Confirmed by David | 2026-12-18 |
+| ARES `gpt-a` and `gpt-b` are nonprofit ChatGPT Business seats (about $8 to $10 a month) in the same workspace | Confirmed by David | 2026-12-18 |
 | In practice the Codex accounts last much longer than the Claude accounts | Observed by David, not documented | 2026-12-18 |
 | Remote Control needs a full `claude auth login`, not setup-token | Confirmed (earlier write-up) | Claude Code docs |
 | Unmodified Claude Code binary on own subscription is allowed; Agent SDK with subscription OAuth is not | Confirmed | Claude Code legal and compliance page |
