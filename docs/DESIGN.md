@@ -1,0 +1,497 @@
+# Rosie: design
+
+Status: draft for David's review (2026-12-18). Nothing here is built yet.
+
+Rosie replaces agentd (the `spark-agents` harness) with a much smaller
+program. It keeps the part agentd does well, sharing five subscription
+accounts on the DGX Spark, and hands most of the rest to tools the
+vendors already ship: the Claude Code and Codex CLIs with resumable
+sessions, Codex code review on GitHub, Claude's `/simplify`, and GitHub
+itself as the shared record.
+
+## 1. Decisions needed from David
+
+These are the choices that change the build. The rest of the doc assumes
+the recommended answer.
+
+1. **Where the loop runs.** Recommended: Rosie drives the CLIs locally on
+   the Spark, so tests run on the real machine and every account's usage
+   comes from its plan. Vendor cloud agents (Claude auto-fix, Codex cloud)
+   are add-ons, not the engine. See section 8.
+2. **The third Anthropic account and the ARES seats.** The spark-agents
+   config shows `claude-a` (ARES) and `claude-b` (personal Pro). Name and
+   plan of the second ARES Claude account? Are both ARES Claude accounts
+   seats in one Team org, and are they Premium seats (Standard seats have
+   no Claude Code)? Section 9 suggests a short note to the ARES admin.
+3. **Free resets.** Recommended: Rosie works out the best moment and
+   tells you on Telegram; you press Redeem (`/usage` in the Codex CLI).
+   There is no documented way to redeem headlessly, and spending a reset
+   is a one-way step. Your two Codex resets expire 12/25, so Rosie (or
+   agentd until then) should code on Codex this week.
+4. **Telegram.** Recommended: a new bot for Rosie while it runs beside
+   agentd, because two programs polling one bot steal each other's
+   messages. Merge later if you want one bot.
+5. **Findings ledger location.** Recommended: Rosie's database, mirrored
+   as one sticky comment on the PR. A file in the repo is the other
+   option but adds commits.
+6. **Keep claude-b's 40% reserve** for your own Claude app use? Assumed
+   yes.
+7. **Astra trial.** Recommended: 6 tasks coded with GPT-6.2 Astra at low
+   effort next to Sol at high effort, then decide.
+
+## 2. Goals and non-goals
+
+Goals, in David's words where possible:
+
+- Near-autonomous coding. Rosie asks clarifying questions up front and at
+  real decision points, and the end product is great code.
+- Cost-effective: subscription plans only, no API pricing.
+- Always on, and it survives reboot.
+- Usable from any device on the Tailscale network.
+- Coordination and scheduling are plain code that spends no tokens.
+- Context persists: one resumed session per task, plus a findings ledger
+  so fixed issues aren't raised again.
+- Tests, build and lint decide when code is done, not a model's opinion.
+- Smarter account use: check usage right before each new task, route
+  coding to Codex when Claude is scarce, and spend free resets
+  strategically.
+- Measure rounds, time and account per task, so Rosie can be compared
+  with doing the work by hand.
+
+Non-goals:
+
+- No auto-merge. David merges.
+- No API keys, no token proxy, no pooling of credentials (section 9).
+- No ops work (backups, Ghost, site deploys, Kuma). Those move out of the
+  coding harness (section 11).
+- No Open WebUI / local-model front end for now. Back burner, section 13.
+
+## 3. Why a redesign, briefly
+
+The earlier review of agentd found the problems are structural, not
+tuning:
+
+- Each round starts a fresh, memoryless sandboxed process, so the coder
+  forgets why it made a change and the reviewer forgets what it already
+  raised.
+- The reviewer is read-only and can't run code, so it argues from reading
+  and the coder argues back.
+- About a dozen round budgets and a red-check send-back stop work instead
+  of resolving it.
+- Prompt rules conflict (for example `coder.md:26` vs
+  `sparkagents.py:10601`, `coder.md:30` vs `review_bar.md:25`), and
+  `normalize_review` demotes findings after the fact.
+- `sparkagents.py` is 20,387 lines with 29,643 lines of tests. Nobody can
+  hold that in their head, model or human.
+
+Rosie fixes the cause: one session per task that keeps its context, a
+reviewer that can run code, real checks as the definition of done, and a
+triage step instead of round caps.
+
+## 4. Architecture
+
+```
+            Telegram        GitHub issues/PRs      `rosie` CLI (ssh over Tailscale)
+                \                 |                     /
+                 \                |                    /
+               +---------------------------------------------+
+               |                 rosie daemon                |
+               |  (Python stdlib, systemd user service,      |
+               |   user `agent`, no model calls of its own)  |
+               |                                             |
+               |  lifecycle  scheduler  accounts  ledger     |
+               |      |          |          |        |       |
+               |      +------ SQLite event log ------+       |
+               +---------------------------------------------+
+                      |                         |
+        claude -p --resume <id>        codex exec resume <id>
+        (CLAUDE_CONFIG_DIR per acct)   (CODEX_HOME per acct)
+                      |                         |
+               git worktree per task on the Spark (real tests, Docker)
+                      |
+               draft PR on GitHub  <---  Codex code review (bot, optional)
+```
+
+Principles:
+
+- **Plain code coordinates.** The daemon never calls a model to decide
+  what to do next. It reads quota, picks accounts, starts CLI processes,
+  parses their JSON output, runs checks, and moves tasks between states.
+  Models are only called inside a phase, through the unmodified vendor
+  CLIs. The optional local Qwen4 is used for text jobs (section 7), never
+  for scheduling.
+- **GitHub is the shared truth, the Spark is the engine** (kept from the
+  spark-agents roadmap). The PR, its checks and its comments are what a
+  human sees. Rosie's SQLite file is its working memory.
+- **Every phase is restartable.** State is written before and after each
+  step. After a reboot or crash, Rosie reconciles each open task with
+  GitHub and re-enters its phase, resuming the same CLI session.
+- **One task, one coder session.** A task's coder runs on one pinned
+  account for its whole life where possible (sessions can't move between
+  accounts). Section 6 covers what happens when that account runs out.
+
+### Components and size budget
+
+Python, stdlib only (sqlite3, subprocess, json, urllib), plus the `gh`
+CLI for GitHub. The sizes are budgets to hold the build to, not
+predictions to beat.
+
+| Component | What it does | Lines |
+|---|---|---|
+| `config.py` + health | Load TOML config, check logins and tools at start | 150 |
+| `accounts.py` | Quota readers for both vendors, login checks, free-reset grants (ported from agentd) | 250 |
+| `scheduler.py` | Headroom, coder/reviewer choice, park and wake, reset advice | 200 |
+| `runner.py` | Start a CLI phase, stream-parse JSON, capture session id, detect limits, resume | 300 |
+| `lifecycle.py` | Task state machine, event log, reboot recovery (the core loop) | 350 |
+| `github.py` | Issues, branches, draft PRs, checks, comments via `gh api` | 200 |
+| `review.py` | Review request, findings JSON, ledger, disputes, triage hand-off | 200 |
+| `telegram.py` | Questions with buttons, owner-only, outbox, status | 250 |
+| `local_llm.py` | Optional Qwen4 calls (summaries, provisional review) | 80 |
+| `metrics.py` | Per-task records and weekly report | 70 |
+| `cli.py` | `rosie run/status/pause/resume/answer` | 150 |
+| **Code total** | | **~2,200** |
+| Tests | Unit tests for scheduler and parsers, one fake-CLI end-to-end test | ~1,200 |
+| Prompts | planner, coder, reviewer, triage, simplify (Markdown) | ~250 |
+| systemd units, config example | | ~100 |
+
+Hard cap: 2,500 lines of code. No file over 500 lines without a written
+reason. For scale, agentd is 20,387 lines of code plus 29,643 of tests,
+so Rosie is roughly a tenth.
+
+This corrects the earlier rough figure of 1,500–2,500 lines including
+tests: the code alone is about 2,200, and with tests the total is about
+3,400. The core loop (`lifecycle.py`) is about 350.
+
+The Phase 1 slice (section 12) is about 1,200 lines of code.
+
+## 5. Task lifecycle
+
+```
+NEW -> PLANNING -> SPEC_OK? -> CODING -> PR_OPEN -> REVIEWING
+                                              ^          |
+                                              |          v
+                                           REPLYING <- findings?
+                                              |
+                                  disputed twice / repeats
+                                              v
+                                           TRIAGE -> (asks David if unsure)
+                                              |
+                     green + no open P0/P1    v
+                     ---------------------> SIMPLIFY (large diffs) -> READY -> DONE
+
+side states: PARKED (no quota), NEEDS_DAVID (question waiting), FAILED
+```
+
+1. **Intake.** An issue with the `rosie` label plus an owner-added
+   `approved` label (same gate as agentd), or a Telegram request that
+   Rosie turns into an issue.
+2. **Plan.** A strong model reads the issue and repo, asks David any
+   clarifying questions on Telegram, and writes a short spec with
+   acceptance tests. David approves with a button. Planning is never
+   unattended (kept from the spark-agents roadmap). Small issues labelled
+   `small` can skip straight to a one-line spec David approves.
+3. **Admit.** Plain-code checks: repo clean, base branch green, worktree
+   created, accounts available.
+4. **Code.** One coder session on one account, in a git worktree on the
+   Spark. The coder can run the repo's real build, tests and lint (no
+   read-only sandbox for checks). Rosie records the session id.
+5. **Draft PR.** Rosie pushes the branch as `beep-boop-agent` and opens a
+   draft PR with the spec in the body.
+6. **Review.** A reviewer from the other vendor, on a strong model, in its
+   own session and its own disposable worktree, so it can run the code
+   and tests. It returns JSON findings, only P0 and P1, each with a
+   failing scenario or command. Closed findings from the ledger are
+   passed in with the rule "don't re-raise unless you have new evidence".
+   Codex code review on GitHub may add findings too (section 8); Rosie
+   reads them into the same ledger.
+7. **Reply.** The coder session is resumed with the findings. For each
+   one it fixes it (and shows the check) or disputes it with evidence.
+8. **Converge.** Done when checks are green and no undisputed P0/P1 is
+   open. A disputed finding goes back to the reviewer once. If it is still
+   disputed, or the same finding comes back, it goes to triage.
+9. **Triage.** A strong model gets the full logs, the ledger and both
+   sides. It can overrule a finding, accept it, or rewrite the fix plan.
+   If it can't decide, Rosie asks David on Telegram with the two
+   positions and a recommendation. This replaces round caps: work stops
+   on a decision, not a counter.
+10. **Simplify.** After a large change (say over 300 changed lines), run
+    a simplify pass (section 7), then checks, then a light re-review of
+    the simplify diff only.
+11. **Ready.** Rosie marks the PR ready for review and sends David a
+    short Telegram summary: what changed, checks, findings closed, any
+    overrules. David merges.
+
+### Context across rounds
+
+```sql
+-- illustrative
+CREATE TABLE sessions (task INTEGER, role TEXT, account TEXT,
+                       vendor TEXT, session_id TEXT, started TEXT);
+CREATE TABLE findings (id INTEGER PRIMARY KEY, task INTEGER,
+                       source TEXT,          -- reviewer | codex-bot | triage
+                       severity TEXT,        -- P0 | P1
+                       file TEXT, scenario TEXT,
+                       status TEXT,          -- open | fixed | disputed | overruled
+                       evidence TEXT, raised_round INTEGER, closed_round INTEGER);
+CREATE TABLE events (task INTEGER, at TEXT, kind TEXT, data TEXT);  -- append-only
+```
+
+Resuming is the vendors' own feature:
+
+```bash
+# Claude: session id comes from the stream-json init event
+claude -p --output-format stream-json --verbose --resume "$SID" "$PROMPT"
+# Codex: thread id comes from the first --json event, thread.started
+codex exec --json resume "$TID" "$PROMPT"
+```
+
+Rules stay in each target repo's `AGENTS.md` / `CLAUDE.md`, not in
+Rosie's prompts. Rosie's prompts only describe the phase and the output
+format. That removes the rule conflicts agentd had.
+
+## 6. Account scheduler
+
+All plain code. The quota reads are the same calls agentd already makes
+(section 10) and don't send a prompt to any model.
+
+**When:** refresh every account's quota right before a task starts and
+before each phase.
+
+**Inputs per account:** 5-hour and weekly used %, reset times,
+model-scoped weekly limits (Claude), credits, banked free resets and
+their expiry, login state, and a reserve (claude-b: 40%).
+
+**Rules, in order:**
+
+1. **Usable.** Logged in, not parked, and headroom after reserve on both
+   windows is at least the phase's estimated cost.
+2. **Phase cost estimate.** Learned from history: median % of the weekly
+   window per phase, by vendor and model. Defaults until there is data.
+   Subagent usage is included automatically, because it lands in the
+   same account windows.
+3. **Coder vendor.** Compute task-units left per vendor (sum of usable
+   weekly headroom divided by cost per task). Claude runs out faster, so
+   Codex codes by default and Claude plans and reviews. Claude codes when
+   it has clearly more task-units left, or David asks for it on a task.
+4. **Use it or lose it.** Among usable accounts of the chosen vendor,
+   prefer the one whose unused capacity resets soonest
+   (headroom ÷ hours to reset), unless its 5-hour window is nearly full.
+5. **Reviewer.** Strong model, other vendor, with headroom. If none is
+   free: a different account of the same vendor in a fresh session; then
+   the local Qwen4 as a provisional reviewer (re-reviewed by a frontier
+   model before the PR is marked ready); otherwise wait.
+6. **Park and wake.** At agentd's thresholds (light models at 92%, park
+   at 96%, reserve respected), a task parks. If the pinned account resets
+   within a few hours, wait. Otherwise hand the task to another account
+   with a continuation packet (spec, diff, ledger, last check output) and
+   a new session. Rosie never resumes a session on a different account.
+7. **Free resets.** An account holding a banked reset is drained first.
+   Rosie advises redeeming when the account parks, or about 48 hours
+   before the reset expires if the account is under 80% remaining (Codex
+   only allows a reset below 80% remaining). David redeems. For this
+   week: code on gpt-a and gpt-b and redeem each reset when it parks or
+   by Dec 24.
+
+```python
+# illustrative only
+def pick_coder(accounts, est):
+    usable = [a for a in accounts if a.logged_in and not a.parked
+              and a.headroom_after_reserve() >= est[a.vendor]]
+    vendor = max(("codex", "claude"), key=lambda v: task_units(usable, v, est))
+    pool = [a for a in usable if a.vendor == vendor]
+    return max(pool, key=lambda a: (a.has_free_reset, a.headroom / a.hours_to_reset))
+```
+
+## 7. Model roles
+
+| Role | Model | Notes |
+|---|---|---|
+| Planner | Opus 5.5 or GPT-6.2 Sol | Asks David questions, writes spec and acceptance tests |
+| Coder | GPT-6.2 Sol by default, Opus 5.5 when Claude has room | One resumed session per task |
+| Reviewer | The other vendor's strong model | Can run code, P0/P1 only |
+| Triage | Strong model, either vendor | Full logs, may overrule |
+| Subagents | Haiku, GPT-6 Luna | Exploring, running tests, summarising. Mainly to keep the main context clean |
+| Simplify | Claude `/simplify`; a ported Codex skill | After large diffs |
+| Local Qwen4 | Emergency provisional reviewer, log summaries, issue sorting, Telegram text | Never the scheduler |
+
+- **Subagent models.** Claude Code subagents can be pinned to Haiku in
+  their definition. Codex custom agents (`~/.codex/agents/*.toml`) take a
+  `model` field, so an explorer can be pinned to `gpt-6-luna`. There are
+  community reports of Codex subagents inheriting the parent model
+  anyway, so Phase 3 checks this before relying on it.
+- **Fresh-eyes review stays on a strong model.** A cheap reviewer misses
+  the P0s that matter.
+- **Astra vs Sol.** Astra scores slightly higher on coding benchmarks but
+  gets roughly a third as many messages per 5 hours on Business Standard,
+  and costs four times as much per token on the API. OpenAI says Astra at
+  low effort can beat Sol at high effort. Rosie runs a 6-task trial and
+  records quality (findings, check failures, David's edits) against % of
+  limit used.
+- **`/simplify`.** Claude Code has it built in. Codex has no equivalent:
+  its `/review` looks for bugs and missing tests, not simplification.
+  Rosie ports agentd's `prompts/simplify.md` into a Codex skill so either
+  vendor can do the pass. Whether `/simplify` runs in headless `claude -p`
+  needs a quick test.
+
+## 8. Vendor tools: what to use and how
+
+| Tool | Use in Rosie | Why |
+|---|---|---|
+| Claude Code CLI, `claude -p --resume` | Core | Unmodified binary on a subscription login is the supported path |
+| Codex CLI, `codex exec resume` | Core | Same, for Codex |
+| Codex code review on GitHub (`@codex review` or automatic) | Extra reviewer on every draft PR | Flags only P0/P1, reads `## Code Review Rules` in AGENTS.md, matches Rosie's bar |
+| Claude Code auto-fix (`/autofix-pr`) | Optional, Phase 0 test | Runs in an Anthropic cloud VM, so it can't run Spark-only tests. Unknown whether it reacts to Codex bot comments |
+| Claude Code Review, PR Steward | Not used | Billed to usage credits, which is the API-style pricing David wants to avoid |
+| Self-hosted cloud environments (Team) | Later option | Would let Claude cloud sessions run on the Spark. Public beta, off by default |
+| Remote Control (`claude remote-control`) | Talk to Claude on the Spark from the Claude app | Separate always-on unit, section 10 |
+| GitHub branch protection and checks | Definition of done for David's merge | Unchanged |
+
+## 9. Terms that bear on this design
+
+Stated plainly, without a verdict:
+
+- Anthropic's Claude Code legal page says the advertised Pro/Max/Ultra
+  limits "assume ordinary, individual usage of Claude Code and the Agent
+  SDK", and that signing in to "the unmodified Claude Code binary with
+  their own Claude subscription" is allowed. Subscription OAuth in other
+  tools, including Agent SDK apps, is not, and neither is routing
+  requests for others through plan credentials. **So Rosie drives the
+  unmodified `claude` binary, never the Agent SDK with a subscription
+  token, and never a token-rotating proxy.**
+- claude-b is a personal Pro account under the Consumer Terms. The ARES
+  accounts are under the Commercial Terms. Team usage limits are per
+  member, so ARES seats don't pool.
+- OpenAI's Business terms bar sharing one person's login among several
+  users and reselling access. Nothing found addresses one person driving
+  several seats through one harness.
+- Suggested step: a short note to the ARES admin that the two ARES Claude
+  seats and two Codex seats are driven by one automated harness on the
+  Spark for ARES work. That keeps the seat use visible to the people who
+  own the seats.
+
+## 10. Always on, reboot, and remote access
+
+- **`rosie.service`**: a systemd user unit for user `agent`, with linger,
+  `Restart=always` and backoff. No tmux. On start, Rosie reconciles open
+  tasks with GitHub and resumes each phase. Child CLI processes die with
+  the service; the phase reruns with `--resume`, so context isn't lost.
+- **`claude-rc.service`** (from the earlier remote-control write-up):
+  `claude remote-control --spawn same-dir --name Spark` with
+  `CLAUDE_CONFIG_DIR=~/.claude-b`, `Restart=always`, `KillSignal=SIGINT`,
+  plus an hourly check that warns on Telegram 5 days before the sign-in
+  expires. tmux never brought Remote Control back after reboot because
+  the service rebuilt tmux with a plain chat in it.
+- **From any Tailscale device**: Telegram, GitHub, the Claude app (via
+  Remote Control), or `ssh spark rosie status`.
+- **Watchdog**: keep the Rock `spark-watchdog` and Kuma push from
+  spark-agents unchanged.
+
+## 11. What to reuse from spark-agents, and what to drop
+
+Port and trim (copy the logic, not the module):
+
+- Quota readers: `claude_account_windows` (2169), `claude_model_windows`
+  (2248), `claude_free_resets` (2200), `claude_extra_usage` (2220),
+  `codex_rate_limits` (2279), `codex_credits` (2229), `codex_free_resets`
+  (2239), `refresh_quota` (2369). The Claude read uses the undocumented
+  `/api/oauth/usage` endpoint, so keep it isolated and tolerant of change.
+- Limit logic: `thresholds` (2601), `reserve` (2611), `headroom_score`
+  (2830), `hit_limit` (1785), `park_if_limited` (9134).
+- Account plumbing: `account_env` (3674), login checks, setup-token
+  handling, token stripping, the `agent` user isolation.
+- Telegram outbox, buttons and owner-only check; the `beep-boop-agent`
+  bot account; the `approved` label gate.
+- systemd units, Rock watchdog, Kuma, `usage.jsonl` reporting, `/models`
+  smoke tests, `ops/local-llm`, and `prompts/simplify.md`.
+
+Drop:
+
+- Round budgets, the red-check send-back, `RESHAPE_STOP`.
+- P2/P3 findings and `normalize_review` demotions.
+- `coder_resume.md` (sessions resume instead) and per-round bookkeeping.
+- Sweeps machinery (replaced by the simplify pass), auto-diagnose issues
+  (replaced by triage), the plan-compare and research steps.
+- Ops jobs (backups, Ghost pulls, site deploys) move to a separate `ops`
+  repo or stay on agentd until it is retired.
+
+## 12. Migration plan
+
+**Phase 0, no code (this week).**
+- Turn on Codex code review for Lesson3 and try Claude auto-fix on 3–4
+  PRs. Answer: does auto-fix react to Codex bot comments? Do Codex
+  reviews count against the plan?
+- Install `claude-rc.service` so Remote Control survives reboot.
+- Spend the two Codex free resets before 12/25 (agentd can do the coding).
+- Ask the ARES admin the seat questions in section 1.
+- Record a baseline from agentd's usage and outcomes for 10 recent tasks.
+
+**Phase 1, the smallest useful slice (~1,200 lines).**
+`rosie run <issue>` as a one-shot command: quota pick, one coder session
+with real checks, draft PR, local cross-vendor P0/P1 review with the
+ledger, one reply exchange, Telegram notice. Runs beside agentd on issues
+labelled `rosie`, on one repo.
+
+**Phase 2.** Daemon with reboot recovery, the planning step on Telegram,
+disputes and triage, the full scheduler with free-reset advice.
+
+**Phase 3.** Simplify pass, cheap subagents (verify Codex model pinning),
+Qwen4 roles, metrics report, Astra trial.
+
+**Phase 4.** Move repos over one at a time, then retire agentd.
+
+Each phase ends with David's review of a few real tasks before the next
+starts.
+
+## 13. Back burner
+
+- Open WebUI with Qwen4 as a front door. Possible later, but it would
+  lose direct design conversations with Claude, which David values.
+- ARES shared workspaces: Team usage is per member, so they don't pool
+  limits. They may still help with shared projects and settings; not
+  needed for Rosie.
+
+## 14. Measurement
+
+Per task: accounts and models used per phase, review exchanges, disputes,
+triage calls, questions to David, wall time, quota % before and after on
+each account, and tokens where the CLI reports them. A weekly Telegram
+report compares Rosie with agentd's baseline and with tasks David did by
+hand.
+
+## 15. Facts: confirmed vs inferred
+
+Confirmed means read in current vendor docs on 2026-12-17/18.
+
+| Fact | Status | Source |
+|---|---|---|
+| `codex exec resume <id>` resumes a session; `--json` first event `thread.started` has the id | Confirmed | [Codex non-interactive mode](https://learn.chatgpt.com/docs/non-interactive-mode) |
+| Codex custom agents can set `model`; with nothing set, subagents inherit the parent model | Confirmed | [Codex subagents](https://learn.chatgpt.com/docs/agent-configuration/subagents) |
+| Codex subagents sometimes ignore their configured model | Inferred (community reports) | [OpenAI community thread](https://community.openai.com/t/issue-where-chatgpt-codex-sub-agents-inherit-the-parent-model-instead-of-using-the-model-specified-in-the-agent-configuration/1386539) |
+| Codex GitHub review: `@codex review` or automatic, P0/P1 only, reads `## Code Review Rules` in AGENTS.md | Confirmed | [Codex code review in GitHub](https://learn.chatgpt.com/docs/third-party/github) |
+| Codex GitHub review plans, usage counting, bot triggers, pushing fixes | Not stated in docs | same page |
+| Codex has no `/simplify`; `/review` reviews the working tree | Confirmed | Codex CLI slash commands docs |
+| Codex banked resets: one-time, expire per offer, redeem via `/usage`, only below 80% remaining | Confirmed | OpenAI help article 20001498 |
+| Codex resets can be redeemed headlessly | Not documented; assume no | same |
+| Claude auto-fix runs in a cloud session, counts against plan usage, reacts to review comments and CI failures | Confirmed | [Claude Code on the web](https://code.claude.com/docs/en/claude-code-on-the-web) |
+| Claude auto-fix reacts to bot (Codex) comments | Unconfirmed, Phase 0 test | same |
+| Claude Code Review and PR Steward bill to usage credits; Code Review ignores bot comments | Confirmed | Claude Code docs |
+| Team usage limits are per member | Confirmed | Claude Code docs |
+| Remote Control needs a full `claude auth login`, not setup-token | Confirmed (earlier write-up) | Claude Code docs |
+| Unmodified Claude Code binary on own subscription is allowed; Agent SDK with subscription OAuth is not | Confirmed | Claude Code legal and compliance page |
+| GPT-6.2 Astra gets roughly a third of Sol's messages per 5h; API price 4x | Confirmed | OpenAI GPT-6.2 release and Codex pricing pages |
+| Claude `/api/oauth/usage` and Codex `account/rateLimits/read` reads spend no model tokens | Inferred from agentd's use | spark-agents `sparkagents.py` 2169, 2279 |
+| ChatGPT Business seats pool usage or not | Unverified | help article failed to load |
+| `/simplify` works in headless `claude -p` | Unverified, quick test | |
+
+## 16. Prior art worth borrowing from
+
+- **claudexor** (MIT): per-account credential profiles, rotation only on
+  typed vendor-limit signals, never resumes across accounts, hands off
+  with a continuation packet. Rosie's park-and-hand-off rule follows it.
+- **claw-orchestrator** (MIT): runtime-verified acceptance checks,
+  session hand-off across engines, a ledger, durable workflows.
+- **orch / multi-agent-orchestrator**: append-only event log, pause on
+  quota, reuse sessions.
+
+None of them is a drop-in replacement: Rosie's value is the
+usage-aware scheduler across five subscription accounts on one machine.
