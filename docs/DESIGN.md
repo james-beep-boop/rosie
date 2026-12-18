@@ -470,6 +470,8 @@ Drop:
   paid credits for code reviews turned off, so a used-up allowance
   stops reviews instead of charging.
 - Install `claude-rc.service` so Remote Control survives reboot.
+- Make an OpenRouter key for Rosie with a $0 credit limit, and store it
+  on the Spark for user `agent`.
 - Spend the two Codex free resets before 12/25 (agentd can do the coding).
 - Ask the ARES admin the seat questions in section 1.
 - Record a baseline from agentd's usage and outcomes for 10 recent tasks.
