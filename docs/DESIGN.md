@@ -1,6 +1,6 @@
 # Rosie: design
 
-Status: draft for David's review (2026-12-18). Nothing here is built yet.
+Status: plan agreed by David on 2026-12-18. Nothing here is built yet.
 
 Rosie replaces agentd (the `spark-agents` harness) with a much smaller
 program. It keeps the part agentd does well, sharing five subscription
@@ -9,35 +9,33 @@ vendors already ship: the Claude Code and Codex CLIs with resumable
 sessions, Codex code review on GitHub, Claude's `/simplify`, and GitHub
 itself as the shared record.
 
-## 1. Decisions needed from David
+## 1. Decisions (agreed 2026-12-18)
 
-These are the choices that change the build. The rest of the doc assumes
-the recommended answer.
+David agreed with every recommendation below on 2026-12-18.
 
-1. **Where the loop runs.** Recommended: Rosie drives the CLIs locally on
-   the Spark, so tests run on the real machine and every account's usage
-   comes from its plan. Vendor cloud agents (Claude auto-fix, Codex cloud)
-   are add-ons, not the engine. See section 8.
-2. **The third Anthropic account and the ARES seats.** The spark-agents
-   config shows `claude-a` (ARES) and `claude-b` (personal Pro). Name and
-   plan of the second ARES Claude account? Are both ARES Claude accounts
-   seats in one Team org, and are they Premium seats (Standard seats have
-   no Claude Code)? Section 9 suggests a short note to the ARES admin.
-3. **Free resets.** Recommended: Rosie works out the best moment and
-   tells you on Telegram; you press Redeem (`/usage` in the Codex CLI).
-   There is no documented way to redeem headlessly, and spending a reset
-   is a one-way step. Your two Codex resets expire 12/25, so Rosie (or
-   agentd until then) should code on Codex this week.
-4. **Telegram.** Recommended: a new bot for Rosie while it runs beside
-   agentd, because two programs polling one bot steal each other's
-   messages. Merge later if you want one bot.
-5. **Findings ledger location.** Recommended: Rosie's database, mirrored
-   as one sticky comment on the PR. A file in the repo is the other
-   option but adds commits.
-6. **Keep claude-b's 40% reserve** for your own Claude app use? Assumed
-   yes.
-7. **Astra trial.** Recommended: 6 tasks coded with GPT-6.2 Astra at low
-   effort next to Sol at high effort, then decide.
+1. **Where the loop runs.** Rosie drives the CLIs locally on the Spark,
+   so tests run on the real machine and every account's usage comes from
+   its plan. Vendor cloud agents (Claude auto-fix, Codex cloud) are
+   add-ons, not the engine. See section 8.
+2. **Accounts.** Five: `claude-a` and `claude-c` (David's two ARES
+   Claude accounts), `claude-b` (personal Pro), and `gpt-a` and `gpt-b`
+   (ARES ChatGPT Business). Still to confirm: whether `claude-a` and
+   `claude-c` are seats in the same ARES Team org, and whether they are
+   Premium seats (Standard seats have no Claude Code). Section 9 suggests
+   a short note to the ARES admin.
+3. **Free resets.** Rosie works out the best moment and tells David on
+   Telegram, and he presses Redeem (`/usage` in the Codex CLI). There is
+   no documented way to redeem headlessly, and spending a reset is a
+   one-way step. The two Codex resets expire 12/25, so coding runs on
+   Codex this week.
+4. **Telegram.** A new bot for Rosie while it runs beside agentd,
+   because two programs polling one bot steal each other's messages.
+   Merge later if wanted.
+5. **Findings ledger.** Rosie's database, mirrored as one sticky comment
+   on the PR.
+6. **claude-b keeps a 40% reserve** for David's own Claude app use.
+7. **Astra trial.** 6 tasks coded with GPT-6.2 Astra at low effort next
+   to Sol at high effort, then decide.
 
 ## 1a. Machines
 
