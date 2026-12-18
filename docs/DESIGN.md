@@ -37,6 +37,14 @@ David agreed with every recommendation below on 2026-12-18.
 6. **claude-b keeps a 40% reserve** for David's own Claude app use.
 7. **Astra trial.** 6 tasks coded with GPT-6.2 Astra at low effort next
    to Sol at high effort, then decide.
+8. **Codex code review on GitHub is on** (decided 2026-12-18), with
+   automatic review for every PR and paid credits for code reviews left
+   off. It uses a separate Code Review allowance, not the coding limits,
+   so a used-up allowance only pauses reviews. Section 8.
+9. **OpenRouter free models are the last-resort backup** (decided
+   2026-12-18): a provisional, text-only reviewer and summary writer
+   when no subscription account and no local Qwen4 can do the job.
+   Section 7.
 
 ## 1a. Machines
 
@@ -77,7 +85,9 @@ Goals, in David's words where possible:
 Non-goals:
 
 - No auto-merge. David merges.
-- No API keys, no token proxy, no pooling of credentials (section 9).
+- No paid API keys, no token proxy, no pooling of credentials (section 9).
+  The one key is OpenRouter's, limited to free models with a $0 credit
+  limit (section 7).
 - No ops work (backups, Ghost, site deploys, Kuma). Those move out of the
   coding harness (section 11).
 - No Open WebUI / local-model front end for now. Back burner, section 13.
@@ -163,10 +173,10 @@ predictions to beat.
 | `review.py` | Review request, findings JSON, ledger, disputes, triage hand-off | 200 |
 | `telegram.py` | Questions with buttons, owner-only, outbox | 250 |
 | `reports.py` | `/status` and `/quota`, rewritten to match today's look; the 6 AM morning report adds its own lines and calls those two (section 10a) | 350 |
-| `local_llm.py` | Optional Qwen4 calls (summaries, provisional review) | 80 |
+| `local_llm.py` | Optional Qwen4 calls, then free OpenRouter models as backup (summaries, provisional review) | 120 |
 | `metrics.py` | Per-task records and weekly report | 70 |
 | `cli.py` | `rosie run/status/pause/resume/answer` | 150 |
-| **Code total** | | **~2,550** |
+| **Code total** | | **~2,600** |
 | Tests | Unit tests for scheduler and parsers, one fake-CLI end-to-end test | ~1,200 |
 | Prompts | planner, coder, reviewer, triage, simplify (Markdown) | ~250 |
 | systemd units, config example | | ~100 |
@@ -176,8 +186,8 @@ reason. For scale, agentd is 20,387 lines of code plus 29,643 of tests,
 so Rosie is roughly a tenth.
 
 This corrects the earlier rough figure of 1,500–2,500 lines including
-tests: the code alone is about 2,550, and with tests the total is about
-3,800. The core loop (`lifecycle.py`) is about 350. About 350 of the code
+tests: the code alone is about 2,600, and with tests the total is about
+3,850. The core loop (`lifecycle.py`) is about 350. About 350 of the code
 keeps `/status`, `/quota` and the morning report looking as they do now.
 
 The Phase 1 slice (section 12) is about 1,200 lines of code.
@@ -297,7 +307,8 @@ their expiry, login state, and a reserve (claude-b: 40%).
 5. **Reviewer.** Strong model, other vendor, with headroom. If none is
    free: a different account of the same vendor in a fresh session; then
    the local Qwen4 as a provisional reviewer (re-reviewed by a frontier
-   model before the PR is marked ready); otherwise wait.
+   model before the PR is marked ready); then a free OpenRouter model
+   the same way, for public repos only; otherwise wait.
 6. **Park and wake.** At agentd's thresholds (light models at 92%, park
    at 96%, reserve respected), a task parks. If the pinned account resets
    within a few hours, wait. Otherwise hand the task to another account
@@ -331,6 +342,7 @@ def pick_coder(accounts, est):
 | Subagents | Haiku, GPT-6 Luna | Exploring, running tests, summarising. Mainly to keep the main context clean |
 | Simplify | Claude `/simplify`; a ported Codex skill | After large diffs |
 | Local Qwen4 | Emergency provisional reviewer, log summaries, issue sorting, Telegram text | Never the scheduler |
+| OpenRouter free models (Nemotron 3 Ultra, then Super) | Last-resort provisional reviewer and summary writer, only when the Qwen4 is down or busy | Text only, public repos only, never the scheduler |
 
 - **Subagent models.** Claude Code subagents can be pinned to Haiku in
   their definition. Codex custom agents (`~/.codex/agents/*.toml`) take a
@@ -345,6 +357,19 @@ def pick_coder(accounts, est):
   low effort can beat Sol at high effort. Rosie runs a 6-task trial and
   records quality (findings, check failures, David's edits) against % of
   limit used.
+- **OpenRouter backup.** Free `:free` models cost nothing but are slow
+  and rate-limited: 20 requests a minute, and 50 a day until the account
+  has bought $10 of credits in total, then 1,000 a day. A review is one
+  request, so 50 a day is plenty for emergencies. Rosie sends the spec,
+  the diff and the open ledger and asks for the same findings JSON; the
+  model can't run code, so its findings are provisional and a frontier
+  reviewer checks them before the PR is marked ready, as with the Qwen4.
+  NVIDIA logs prompts to its free Nemotron endpoints to improve its
+  products and asks for no confidential data, so Rosie uses OpenRouter
+  only for repos marked `public` in its config and never sends env files
+  or secrets. The key gets a $0 credit limit and Rosie calls only
+  `:free` model ids, so it can't run up a bill. Model ids change, so the
+  list lives in config, not code.
 - **`/simplify`.** Claude Code has it built in. Codex has no equivalent:
   its `/review` looks for bugs and missing tests, not simplification.
   Rosie ports agentd's `prompts/simplify.md` into a Codex skill so either
@@ -357,7 +382,7 @@ def pick_coder(accounts, est):
 |---|---|---|
 | Claude Code CLI, `claude -p --resume` | Core | Unmodified binary on a subscription login is the supported path |
 | Codex CLI, `codex exec resume` | Core | Same, for Codex |
-| Codex code review on GitHub (`@codex review` or automatic) | Extra reviewer on every draft PR | Flags only P0/P1, reads `## Code Review Rules` in AGENTS.md, matches Rosie's bar |
+| Codex code review on GitHub (automatic) | Extra reviewer on every PR, on by David's decision; paid credits for code reviews stay off | Flags only P0/P1, reads `## Code Review Rules` in AGENTS.md, matches Rosie's bar; uses its own Code Review allowance, not the coding limits |
 | Claude Code auto-fix (`/autofix-pr`) | Optional, Phase 0 test | Runs in an Anthropic cloud VM, so it can't run Spark-only tests. Unknown whether it reacts to Codex bot comments |
 | Claude Code Review, PR Steward | Not used | Billed to usage credits, which is the API-style pricing David wants to avoid |
 | Self-hosted cloud environments (Team) | Later option | Would let Claude cloud sessions run on the Spark. Public beta, off by default |
