@@ -20,10 +20,16 @@ David agreed with every recommendation below on 2026-12-18.
 2. **Accounts.** Five: `claude-a` and `claude-c` (David's two ARES
    Claude accounts), `claude-b` (personal Pro), and `gpt-a` and `gpt-b`
    (ARES ChatGPT Business). David confirmed on 2026-12-18 that
-   `claude-a` and `claude-c` are seats in the same ARES Team org, both on
-   the Premium seat type, the Team seat that includes Claude Code. Team limits are per member, so the two seats
-   don't pool, and Rosie tracks each one separately. Section 9 suggests
-   a short note to the ARES admin.
+   `claude-a` and `claude-c` are seats in the same ARES Team org, both
+   on the nonprofit Team Standard seat (under $20 each; Anthropic lists
+   nonprofit Team Standard at $8 a seat). Standard includes Claude Code,
+   with about 1.25x Pro's usage per 5-hour session plus a weekly cap;
+   Premium would be 6.25x. Team limits are per member, so the two seats
+   don't pool, and Rosie tracks each one separately. With `claude-b`
+   (Pro, 40% held back), the Claude side is roughly three Pro-sized
+   accounts in all, so Claude capacity is the scarce resource and
+   section 6 has Codex code by default. Section 9 suggests a short note
+   to the ARES admin.
 3. **Free resets.** Rosie works out the best moment and tells David on
    Telegram, and he presses Redeem (`/usage` in the Codex CLI). There is
    no documented way to redeem headlessly, and spending a reset is a
@@ -297,7 +303,8 @@ their expiry, login state, and a reserve (claude-b: 40%).
    Subagent usage is included automatically, because it lands in the
    same account windows.
 3. **Coder vendor.** Compute task-units left per vendor (sum of usable
-   weekly headroom divided by cost per task). Claude runs out faster, so
+   weekly headroom divided by cost per task). Claude runs out faster
+   (three Pro-sized accounts: two Team Standard seats and `claude-b`), so
    Codex codes by default and Claude plans and reviews. Claude codes when
    it has clearly more task-units left, or David asks for it on a task.
 4. **Use it or lose it.** Among usable accounts of the chosen vendor,
@@ -481,7 +488,7 @@ Drop:
 - Install `claude-rc.service` so Remote Control survives reboot.
 - Store David's OpenRouter key on the Spark for user `agent`.
 - Spend the two Codex free resets before 12/25 (agentd can do the coding).
-- Ask the ARES admin the seat questions in section 1.
+- Send the ARES admin the short note in section 9, if David wants to.
 - Record a baseline from agentd's usage and outcomes for 10 recent tasks.
 
 **Phase 1, the smallest useful slice (~1,200 lines).** `/status` and `/quota` come over in Phase 2 and the morning report in Phase 3; agentd keeps sending them until then.
@@ -576,6 +583,8 @@ Confirmed means read in current vendor docs on 2026-12-17/18.
 | Claude auto-fix reacts to bot (Codex) comments | Unconfirmed, Phase 0 test | same |
 | Claude Code Review and PR Steward bill to usage credits; Code Review ignores bot comments | Confirmed | Claude Code docs |
 | Team usage limits are per member | Confirmed | Claude Code docs |
+| Team Standard includes Claude Code at about 1.25x Pro per 5-hour session plus a weekly cap; Premium is 6.25x; nonprofit Team Standard is $8 a seat | Confirmed | [Team plan](https://support.claude.com/en/articles/9266767-what-is-the-claude-team-plan), [Premium seats](https://support.claude.com/en/articles/12004354-how-to-purchase-and-manage-premium-seats), [Claude for Nonprofits](https://claude.com/nonprofits) |
+| ARES `claude-a` and `claude-c` are nonprofit Team Standard seats | Confirmed by David | 2026-12-18 |
 | Remote Control needs a full `claude auth login`, not setup-token | Confirmed (earlier write-up) | Claude Code docs |
 | Unmodified Claude Code binary on own subscription is allowed; Agent SDK with subscription OAuth is not | Confirmed | Claude Code legal and compliance page |
 | GPT-6.2 Astra gets roughly a third of Sol's messages per 5h; API price 4x | Confirmed | OpenAI GPT-6.2 release and Codex pricing pages |
