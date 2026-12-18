@@ -56,6 +56,17 @@ David agreed with every recommendation below on 2026-12-18.
    2026-12-18): a provisional, text-only reviewer and summary writer
    when no subscription account and no local Qwen4 can do the job.
    Section 7.
+10. **GPT's review is adopted** (David, 2026-12-18). All eleven points
+    are in this doc: readiness tied to the exact PR head (section 5),
+    a defined boundary for what agents can reach (5.1), safe reruns
+    (5.2), blocking disputes and required checks (5, 5.3), rules for
+    stalled work (5.4), a simpler scheduler until there is data
+    (section 6), a continuation record kept even when resume works,
+    explicit coexistence with agentd and metrics from Phase 1
+    (section 12). Codex writes the pilot's code, because David has
+    Codex capacity now and little Claude capacity, and Claude auto-fix
+    stays off the pilot branches so each has one writer. The line
+    count is a guide, not a cap: working well comes first.
 
 ## 1a. Machines
 
@@ -143,7 +154,7 @@ triage step instead of round caps.
         claude -p --resume <id>        codex exec resume <id>
         (CLAUDE_CONFIG_DIR per acct)   (CODEX_HOME per acct)
                       |                         |
-               git worktree per task on the Spark (real tests, Docker)
+               git worktree per task on the Spark (isolated checks, 5.1)
                       |
                draft PR on GitHub  <---  Codex code review (bot, optional)
 ```
@@ -162,6 +173,13 @@ Principles:
 - **Every phase is restartable.** State is written before and after each
   step. After a reboot or crash, Rosie reconciles each open task with
   GitHub and re-enters its phase, resuming the same CLI session.
+- **Every side effect is checked against GitHub.** Rosie records the
+  intent before a push, branch or PR, and marks it done only after
+  reading it back from GitHub. A rerun finds what is already there
+  instead of creating it twice (section 5.2).
+- **Readiness belongs to one commit.** Checks and reviews count only for
+  the commit they ran on. When the PR's head moves, the old evidence is
+  stale (section 5).
 - **One task, one coder session.** A task's coder runs on one pinned
   account for its whole life where possible (sessions can't move between
   accounts). Section 6 covers what happens when that account runs out.
@@ -178,29 +196,34 @@ predictions to beat.
 | `accounts.py` | Quota readers for both vendors, login checks, free-reset grants (ported from agentd) | 250 |
 | `scheduler.py` | Headroom, coder/reviewer choice, park and wake, reset advice | 200 |
 | `runner.py` | Start a CLI phase, stream-parse JSON, capture session id, detect limits, resume | 300 |
-| `lifecycle.py` | Task state machine, event log, reboot recovery (the core loop) | 350 |
-| `github.py` | Issues, branches, draft PRs, checks, comments via `gh api` | 200 |
-| `review.py` | Review request, findings JSON, ledger, disputes, triage hand-off | 200 |
+| `lifecycle.py` | Task state machine, candidate commit, event log, reboot recovery, stall rules (the core loop) | 450 |
+| `github.py` | Issues, branches, draft PRs, checks, comments via `gh api`; finds existing branches and PRs on a rerun and confirms each write | 250 |
+| `sandbox.py` | Runs repo checks isolated with bubblewrap (no secrets, sockets or network), ported from agentd's `check_isolate` | 120 |
+| `review.py` | Review request, schema-checked findings, ledger with stable finding IDs, disputes, triage hand-off | 250 |
 | `telegram.py` | Questions with buttons, owner-only, outbox | 250 |
 | `reports.py` | `/status` and `/quota`, rewritten to match today's look; the 6 AM morning report adds its own lines and calls those two (section 10a) | 350 |
 | `local_llm.py` | Optional Qwen4 calls, then free OpenRouter models as backup (summaries, provisional review) | 120 |
-| `metrics.py` | Per-task records and weekly report | 70 |
+| `metrics.py` | Per-task records from Phase 1, weekly report later | 100 |
 | `cli.py` | `rosie run/status/pause/resume/answer` | 150 |
-| **Code total** | | **~2,600** |
-| Tests | Unit tests for scheduler and parsers, one fake-CLI end-to-end test | ~1,200 |
+| **Code total** | | **~2,950** |
+| Tests | Unit tests for scheduler and parsers, fake-CLI end-to-end tests including a crash after push and after PR creation | ~1,450 |
 | Prompts | planner, coder, reviewer, triage, simplify (Markdown) | ~250 |
 | systemd units, config example | | ~100 |
 
-Hard cap: 3,000 lines of code. No file over 500 lines without a written
+The line counts are a guide, not a cap (David, 2026-12-18): working
+well comes first. If safety and recovery push the total up, cut optional
+pieces first (Qwen4 and OpenRouter roles, the Astra trial, automatic
+simplify), not the safeguards. No file over 500 lines without a written
 reason. For scale, agentd is 20,387 lines of code plus 29,643 of tests,
-so Rosie is roughly a tenth.
+so Rosie is still roughly a seventh.
 
-This corrects the earlier rough figure of 1,500–2,500 lines including
-tests: the code alone is about 2,600, and with tests the total is about
-3,850. The core loop (`lifecycle.py`) is about 350. About 350 of the code
-keeps `/status`, `/quota` and the morning report looking as they do now.
+The code is now about 2,950 lines and about 4,400 with tests, up from
+2,600 and 3,850 after GPT's review added the safeguards in sections 5.1
+to 5.4. The core loop (`lifecycle.py`) is about 450. About 350 of the
+code keeps `/status`, `/quota` and the morning report looking as they do
+now.
 
-The Phase 1 slice (section 12) is about 1,200 lines of code.
+The Phase 1 slice (section 12) is about 1,500 lines of code.
 
 ## 5. Task lifecycle
 
@@ -229,49 +252,134 @@ side states: PARKED (no quota), NEEDS_DAVID (question waiting), FAILED
    unattended (kept from the spark-agents roadmap). Small issues labelled
    `small` can skip straight to a one-line spec David approves.
 3. **Admit.** Plain-code checks: repo clean, base branch green, worktree
-   created, accounts available.
+   created, coder and reviewer accounts both available. Rosie records the
+   base commit.
 4. **Code.** One coder session on one account, in a git worktree on the
-   Spark. The coder can run the repo's real build, tests and lint (no
-   read-only sandbox for checks). Rosie records the session id.
-5. **Draft PR.** Rosie pushes the branch as `beep-boop-agent` and opens a
-   draft PR with the spec in the body.
+   Spark. The coder can run the repo's real build, tests and lint inside
+   the boundary in section 5.1. Coders don't run git: when the session
+   ends, Rosie commits what it left and records that commit as the
+   candidate (as agentd does). Rosie records the session id. Every
+   process has a timeout (section 5.4).
+5. **Draft PR.** Rosie pushes the candidate as `beep-boop-agent` to the
+   task's own branch, `rosie/<issue>`, and opens a draft PR with the spec
+   in the body. It looks for an existing branch and PR first (section
+   5.2).
 6. **Review.** A reviewer from the other vendor, on a strong model, in its
-   own session and its own disposable worktree, so it can run the code
-   and tests. It returns JSON findings, only P0 and P1, each with a
-   failing scenario or command. Closed findings from the ledger are
+   own session and its own disposable worktree at the candidate commit,
+   so it can run the code and tests. It returns JSON findings, only P0
+   and P1, each with a concrete failing scenario and a command where one
+   exists. The answer is checked against a schema: a run that fails,
+   times out or returns malformed output is a failed review, never an
+   empty one (agentd makes the same distinction). Closed findings from the ledger are
    passed in with the rule "don't re-raise unless you have new evidence".
    Codex code review on GitHub may add findings too (section 8); Rosie
-   reads them into the same ledger.
+   reads them into the same ledger, tagged `codex-bot`, as supplemental
+   findings during the pilot.
 7. **Reply.** The coder session is resumed with the findings. For each
    one it fixes it (and shows the check) or disputes it with evidence.
-8. **Converge.** Done when checks are green and no undisputed P0/P1 is
-   open. A disputed finding goes back to the reviewer once. If it is still
-   disputed, or the same finding comes back, it goes to triage.
+8. **Converge.** Done when every required check (section 5.3) passes on
+   the candidate commit and no P0/P1 is open. A disputed finding stays
+   open and blocking. It closes only when the reviewer accepts the fix,
+   triage overrules it with recorded evidence, or David accepts the risk
+   on Telegram. A disputed finding goes back to the reviewer once. If it
+   is still disputed, or the same finding comes back, it goes to triage.
 9. **Triage.** A strong model gets the full logs, the ledger and both
    sides. It can overrule a finding, accept it, or rewrite the fix plan.
    If it can't decide, Rosie asks David on Telegram with the two
    positions and a recommendation. This replaces round caps: work stops
    on a decision, not a counter.
 10. **Simplify.** After a large change (say over 300 changed lines), run
-    a simplify pass (section 7), then checks, then a light re-review of
-    the simplify diff only.
-11. **Ready.** Rosie marks the PR ready for review and sends David a
-    short Telegram summary: what changed, checks, findings closed, any
-    overrules. David merges.
+    a simplify pass (section 7). Its commit is the new candidate, so the
+    required checks run again, then a light re-review of the simplify
+    diff only.
+11. **Ready.** Rosie marks the PR ready only when the evidence is for
+    the PR's current head: required local checks, required CI checks and
+    the review all ran on that exact commit. The Telegram summary says
+    what changed, which checks passed locally and which CI checks passed,
+    findings closed and by whom, and any overrules or test changes.
+    David merges. If the head moves (David pushes, the branch is updated
+    from base, a simplify commit), readiness goes stale and Rosie checks
+    the new head again. Rosie keeps human commits and never force-pushes
+    over them; a merge conflict stops the task for David.
+
+### 5.1 What agents can reach
+
+- **GitHub credentials stay with Rosie.** Coder and reviewer processes
+  run as user `agent` in their own worktree, without the
+  `beep-boop-agent` token in their environment. Rosie alone pushes and
+  writes to GitHub (the same separation agentd has).
+- **Checks run isolated.** Ported from agentd's `check_isolate`:
+  bubblewrap, no secrets, no sockets, no network, writable only in the
+  worktree and a scratch directory. A check that passes only by editing
+  tracked files counts as failed.
+- **Model CLIs run sandboxed.** Claude runs with `--tools` and its
+  sandbox setting required, as in agentd. Codex runs with its sandbox
+  limited to the worktree; Phase 1 confirms the exact setting.
+- **Network.** The CLIs reach their own vendor. Installing dependencies
+  is a separate, logged setup step per repo, not part of a check.
+- **Docker.** Off by default. A repo that needs it lists it in its
+  config, and its checks then use rootless Docker under `agent`, never
+  the system Docker socket, which is as powerful as root. Decided per
+  pilot repo in Phase 1.
+- **The reviewer** gets a disposable worktree at the candidate commit
+  and a scratch directory for logs and artifacts. If it changes tracked
+  files, its verdict is void (agentd's rule), so the candidate it
+  reviewed stays the candidate.
+
+### 5.2 Safe reruns
+
+- One task, one identity: the issue number names the branch
+  (`rosie/<issue>`) and there is one PR per task.
+- Every push, branch or PR is two events: `intent` before the call and
+  `confirmed` after Rosie reads the result back from GitHub. SQLite can't
+  know whether GitHub accepted a call whose answer was lost, so on a
+  restart or rerun an unconfirmed intent is checked against GitHub
+  first: is the branch there at that commit, is a PR open from it?
+- Phase 1 tests a crash right after the push and right after PR
+  creation, while there are few side effects to get wrong.
+
+### 5.3 Checks that count
+
+- Each repo's config lists its required checks: the local commands, and
+  the CI check names that must pass on GitHub.
+- Rosie runs the candidate's own tests and also the base branch's copy
+  of the tests that still apply (claw-orchestrator's rule, section
+  16.3). A diff that deletes or weakens a test, or changes what a base
+  test expects, needs the reviewer's explicit OK, recorded in the ledger
+  and named in the ready notice.
+
+### 5.4 Stalled work
+
+Triage settles disagreements. A stall isn't a disagreement, so it has
+its own rules:
+
+- Every process (coder, reviewer, checks) has a timeout from config. A
+  hung CLI is stopped at its timeout and its session resumed once; a
+  second hang stops the task.
+- The same evidence twice in a row, such as identical failing check
+  output or the coder returning the same diff, stops the task.
+- A stopped task goes to NEEDS_DAVID with a one-line reason, and its
+  branch and draft PR stay for inspection.
 
 ### Context across rounds
 
 ```sql
 -- illustrative
+CREATE TABLE tasks (issue INTEGER PRIMARY KEY, repo TEXT, branch TEXT,
+                    pr INTEGER, spec TEXT, base_sha TEXT,
+                    candidate_sha TEXT, verified_sha TEXT, state TEXT);
 CREATE TABLE sessions (task INTEGER, role TEXT, account TEXT,
                        vendor TEXT, session_id TEXT, started TEXT);
 CREATE TABLE findings (id INTEGER PRIMARY KEY, task INTEGER,
                        source TEXT,          -- reviewer | codex-bot | triage
                        severity TEXT,        -- P0 | P1
-                       file TEXT, scenario TEXT,
-                       status TEXT,          -- open | fixed | disputed | overruled
-                       evidence TEXT, raised_round INTEGER, closed_round INTEGER);
-CREATE TABLE events (task INTEGER, at TEXT, kind TEXT, data TEXT);  -- append-only
+                       file TEXT, scenario TEXT, command TEXT,
+                       sha TEXT,             -- commit the finding was raised on
+                       status TEXT,          -- open | fixed | disputed | overruled | risk_accepted
+                       evidence TEXT, closed_by TEXT,  -- reviewer | triage | david
+                       raised_round INTEGER, closed_round INTEGER);
+CREATE TABLE events (task INTEGER, at TEXT, kind TEXT, data TEXT);  -- append-only;
+                                              -- kind includes intent and confirmed
 ```
 
 Resuming is the vendors' own feature:
@@ -283,6 +391,15 @@ claude -p --output-format stream-json --verbose --resume "$SID" "$PROMPT"
 codex exec --json resume "$TID" "$PROMPT"
 ```
 
+Rosie also keeps a continuation record for every task, even when
+resume works: the approved spec, base and candidate commits, the last
+verified checks and the open findings. If a session disappears (a CLI
+upgrade, a lost session file) or the task moves to another account, the
+new session starts from that record.
+
+Planner, reviewer and triage answers are all checked against a schema,
+and a failed or malformed answer is never read as an empty one.
+
 Rules stay in each target repo's `AGENTS.md` / `CLAUDE.md`, not in
 Rosie's prompts. Rosie's prompts only describe the phase and the output
 format. That removes the rule conflicts agentd had.
@@ -291,6 +408,18 @@ format. That removes the rule conflicts agentd had.
 
 All plain code. The quota reads are the same calls agentd already makes
 (section 10) and don't send a prompt to any model.
+
+**Until there is data (Phase 1 and the pilot):** one Rosie task at a
+time. Codex codes (David's choice for the pilot). A task is admitted
+only when its coder and a reviewer of the other vendor both have
+headroom. A quota reading older than 30 minutes, or a failed read,
+counts as unknown, and an account with unknown quota isn't picked for a
+new phase. With no eligible account, the task waits and David gets one
+Telegram line. The fuller rules below come in Phase 2.
+
+**Which accounts may work on a repo:** each repo's config lists them,
+so ARES repos use the ARES accounts and `claude-b` works only where
+David allows it.
 
 **When:** refresh every account's quota right before a task starts and
 before each phase.
@@ -303,14 +432,19 @@ their expiry, login state, and a reserve (claude-b: 40%).
 
 1. **Usable.** Logged in, not parked, and headroom after reserve on both
    windows is at least the phase's estimated cost.
-2. **Phase cost estimate.** Learned from history: median % of the weekly
-   window per phase, by vendor and model. Defaults until there is data.
-   Subagent usage is included automatically, because it lands in the
-   same account windows.
+2. **Phase cost estimate.** Learned from history: median % per phase, by
+   vendor and model, kept separately for the 5-hour and the weekly
+   window. Defaults until there is data. Subagent usage is included
+   automatically, because it lands in the same account windows. Rosie
+   sees each account's usage before and after a phase, but while agentd
+   or David's own sessions share the account, the difference isn't all
+   Rosie's. Estimates use only phases where nothing else ran, and
+   reports mark the rest as observed, not attributed.
 3. **Coder vendor.** Compute task-units left per vendor (sum of usable
    weekly headroom divided by cost per task). Claude runs out faster
    (three Pro-sized accounts: two Team Standard seats and `claude-b`), so
-   Codex codes by default and Claude plans and reviews. Claude codes when
+   Codex codes by default and Claude plans and reviews. The pilot uses
+   Codex as coder (David, 2026-12-18). Claude codes when
    it has clearly more task-units left, or David asks for it on a task.
 4. **Use it or lose it.** Among usable accounts of the chosen vendor,
    prefer the one whose unused capacity resets soonest
@@ -323,8 +457,7 @@ their expiry, login state, and a reserve (claude-b: 40%).
 6. **Park and wake.** At agentd's thresholds (light models at 92%, park
    at 96%, reserve respected), a task parks. If the pinned account resets
    within a few hours, wait. Otherwise hand the task to another account
-   with a continuation packet (spec, diff, ledger, last check output) and
-   a new session. Rosie never resumes a session on a different account.
+   with the task's continuation record (section 5) and a new session. Rosie never resumes a session on a different account.
 7. **Free resets.** An account holding a banked reset is drained first.
    Rosie advises redeeming when the account parks, or about 48 hours
    before the reset expires if the account is under 80% remaining (Codex
@@ -396,7 +529,7 @@ def pick_coder(accounts, est):
 | Claude Code CLI, `claude -p --resume` | Core | Unmodified binary on a subscription login is the supported path |
 | Codex CLI, `codex exec resume` | Core | Same, for Codex |
 | Codex code review on GitHub (automatic) | Extra reviewer on every PR, on by David's decision; paid credits for code reviews stay off | Flags only P0/P1, reads `## Code Review Rules` in AGENTS.md, matches Rosie's bar; uses its own Code Review allowance, not the coding limits |
-| Claude Code auto-fix (`/autofix-pr`) | Optional, Phase 0 test | Runs in an Anthropic cloud VM, so it can't run Spark-only tests. Unknown whether it reacts to Codex bot comments |
+| Claude Code auto-fix (`/autofix-pr`) | Optional, Phase 0 test on agentd's PRs; off on Rosie's pilot branches so each has one writer and the record shows which reviewer caught what | Runs in an Anthropic cloud VM, so it can't run Spark-only tests. Unknown whether it reacts to Codex bot comments |
 | Claude Code Review, PR Steward | Not used | Billed to usage credits, which is the API-style pricing David wants to avoid |
 | Self-hosted cloud environments (Team) | Later option | Would let Claude cloud sessions run on the Spark. Public beta, off by default |
 | Remote Control (`claude remote-control`) | Talk to Claude on the Spark from the Claude app | Separate always-on unit, section 10 |
@@ -467,6 +600,10 @@ Port and trim (copy the logic, not the module):
   the messages, not agentd's code for them: today's real messages become
   test fixtures, and new, simpler code is written to match them
   (section 10a).
+- The candidate-commit flow (checks, review and push all tied to one
+  commit), isolated checks (`check_isolate`), the Claude sandbox
+  requirement, and schema-checked review answers that tell a failed
+  review from an empty one.
 - Telegram outbox, buttons and owner-only check; the `beep-boop-agent`
   bot account; the `approved` label gate.
 - systemd units, Rock watchdog, Kuma, `usage.jsonl` reporting, `/models`
@@ -496,17 +633,27 @@ Drop:
 - Send the ARES admin the short note in section 9, if David wants to.
 - Record a baseline from agentd's usage and outcomes for 10 recent tasks.
 
-**Phase 1, the smallest useful slice (~1,200 lines).** `/status` and `/quota` come over in Phase 2 and the morning report in Phase 3; agentd keeps sending them until then.
-`rosie run <issue>` as a one-shot command: quota pick, one coder session
-with real checks, draft PR, local cross-vendor P0/P1 review with the
-ledger, one reply exchange, Telegram notice. Runs beside agentd on issues
-labelled `rosie`, on one repo.
+**Phase 1, the smallest useful slice (~1,500 lines).** `/status` and `/quota` come over in Phase 2 and the morning report in Phase 3; agentd keeps sending them until then.
+`rosie run <issue>` as a one-shot command, one end-to-end path on one
+repo: approved issue, a Codex coder session, the candidate commit,
+isolated checks, a draft PR, local cross-vendor P0/P1 review and the
+required CI checks tied to that head, the ledger, one reply exchange,
+a Telegram ready notice, and David's merge. It includes safe reruns
+(tested with a crash after the push and after PR creation), the access
+boundary (section 5.1), stall timeouts, and per-task metrics from the
+first task. One task at a time. It runs beside agentd on issues labelled
+`rosie`. Before both run on the same repo, confirm that agentd skips
+`rosie` issues (add the exclusion to agentd if it doesn't). Moving a
+task between Rosie and agentd is an explicit transfer that reuses its
+branch and PR.
 
 **Phase 2.** Daemon with reboot recovery, the planning step on Telegram,
 disputes and triage, the full scheduler with free-reset advice.
 
 **Phase 3.** Simplify pass, cheap subagents (verify Codex model pinning),
-Qwen4 roles, metrics report, Astra trial.
+Qwen4 and OpenRouter roles, weekly metrics report, Astra trial. These
+optional pieces wait until the core loop shows a gain over agentd's
+baseline.
 
 **Phase 4.** Move repos over one at a time, then retire agentd.
 
@@ -560,6 +707,11 @@ they don't edit the same files.
   needed for Rosie.
 
 ## 14. Measurement
+
+Collected from the first Phase 1 task. To compare similar tasks: time
+to a mergeable PR, David's interventions and edits, CLI runs, quota used
+where it can be attributed (section 6), completion rate, and fixes
+needed after merge.
 
 Per task: accounts and models used per phase, review exchanges, disputes,
 triage calls, questions to David, wall time, quota % before and after on
@@ -641,7 +793,7 @@ section 4; it changes what a few modules look like inside.
 | Project | What it is | Verdict |
 |---|---|---|
 | **claudexor** (MIT, 547 stars) | Per-account credential profiles, rotates only on a typed vendor limit signal, never resumes a session on another account, hands off with a continuation packet. | **Already the model** for Rosie's park-and-hand-off rule (section 6). |
-| **claw-orchestrator** (MIT, 672 stars, read) | Persistent sessions on many engines behind one API; Claude sessions rotate across accounts at a usage limit; a run is "verified" only when checks the agent didn't write pass, and editing those tests refutes it; per-turn ledger with model, tokens and CLI version. | **Borrow the verification rule**: Rosie's done-check runs the repo's own tests from the base branch's copy, and a diff that edits them needs the reviewer's explicit OK. Too large (swarms, delegation, many engines) to adopt whole. |
+| **claw-orchestrator** (MIT, 672 stars, read) | Persistent sessions on many engines behind one API; Claude sessions rotate across accounts at a usage limit; a run is "verified" only when checks the agent didn't write pass, and editing those tests refutes it; per-turn ledger with model, tokens and CLI version. | **Borrow the verification rule**: Rosie's done-check runs the repo's own tests from the base branch's copy, and a diff that edits them needs the reviewer's explicit OK (now part of the lifecycle, section 5.3). Too large (swarms, delegation, many engines) to adopt whole. |
 | **CodexBar** (steipete, MIT, read) | Menu-bar app for macOS plus a Qt app and a CLI for Linux (ARM64 builds exist) that shows usage and reset times for 119 providers. For Claude it reads `/api/oauth/usage` with Claude Code's login (and claude.ai cookies, or a PTY session, as fallbacks); for Codex it reads `backend-api/wham/usage` with `auth.json`, or `codex app-server`; it also lists Codex reset credits with their expiry dates. `codexbar usage --format json` prints it all. | **Reference, not a dependency.** agentd already makes the same zero-token reads in about 150 lines of Python, so Rosie keeps those and borrows CodexBar's endpoint notes and its error handling (section 11). Running its Swift CLI on the Spark for five accounts would add a large binary to do what Rosie already does. Worth running on David's Mac as a personal menu-bar view if he wants one. |
 | **ccswap**, **CodexCLI-Rotate** (inferred) | Switch which login a CLI uses, by hand or on a limit. | Rosie does this with `CLAUDE_CONFIG_DIR` / `CODEX_HOME`, which is simpler. |
 | **magpie** (read), **teamclaude**, **claude-rotate** (inferred) | Local gateways that pool subscriptions behind one endpoint, run one vendor's agent on another vendor's plan, and fail over between accounts mid-request. | **Avoid.** Routing subscription logins through a proxy or into another vendor's agent is what section 9 rules out. |
