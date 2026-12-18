@@ -359,16 +359,17 @@ def pick_coder(accounts, est):
   limit used.
 - **OpenRouter backup.** Free `:free` models cost nothing but are slow
   and rate-limited: 20 requests a minute, and 50 a day until the account
-  has bought $10 of credits in total, then 1,000 a day. A review is one
-  request, so 50 a day is plenty for emergencies. Rosie sends the spec,
+  has bought $10 of credits in total, then 1,000 a day. David's account
+  has bought $10, so it gets 1,000 a day; a review is one request. Rosie sends the spec,
   the diff and the open ledger and asks for the same findings JSON; the
   model can't run code, so its findings are provisional and a frontier
   reviewer checks them before the PR is marked ready, as with the Qwen4.
   NVIDIA logs prompts to its free Nemotron endpoints to improve its
   products and asks for no confidential data, so Rosie uses OpenRouter
   only for repos marked `public` in its config and never sends env files
-  or secrets. The key gets a $0 credit limit and Rosie calls only
-  `:free` model ids, so it can't run up a bill. Model ids change, so the
+  or secrets. The account holds a $10 balance, so the key
+  gets a $0 credit limit and Rosie calls only `:free` model ids; a
+  mistyped model id then fails instead of spending the balance. Model ids change, so the
   list lives in config, not code.
 - **`/simplify`.** Claude Code has it built in. Codex has no equivalent:
   its `/review` looks for bugs and missing tests, not simplification.
