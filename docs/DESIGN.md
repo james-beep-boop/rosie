@@ -39,10 +39,6 @@ the recommended answer.
 7. **Astra trial.** Recommended: 6 tasks coded with GPT-6.2 Astra at low
    effort next to Sol at high effort, then decide.
 
-8. **Hermes.** The MacBook Air runs Hermes. Does it use any of the five
-   accounts? If it does, Rosie should keep a reserve on those accounts,
-   the way it does on claude-b.
-
 ## 1a. Machines
 
 From Lesson3's `COMPUTING-ENVIRONMENT.md` (read 2026-12-18):
@@ -53,8 +49,8 @@ From Lesson3's `COMPUTING-ENVIRONMENT.md` (read 2026-12-18):
 - **Mac mini M4 and MacBook Air M5:** David's main coding machines (the
   M5 replaces the MacBook Air M2, which is being retired). He reaches
   Rosie from them through Telegram, the Claude app or `ssh jhm-spark rosie status`.
-- **Hermes** runs on the MacBook Air M5. It is another agent harness, so
-  check whether it shares Rosie's accounts (question 8).
+- **Hermes** on the MacBook Air M5 is being retired, so Rosie doesn't
+  need to share accounts with it.
 - **Rock 5B:** serves Lesson3 on port 3001, and its browser is the
   treadmill screen (claude.ai/code works there). The Spark reaches it by
   `ssh rock5b`, over the local network only, so Lesson3 deploy or smoke
