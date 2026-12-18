@@ -542,15 +542,65 @@ Confirmed means read in current vendor docs on 2026-12-17/18.
 | ChatGPT Business seats pool usage or not | Unverified | help article failed to load |
 | `/simplify` works in headless `claude -p` | Unverified, quick test | |
 
-## 16. Prior art worth borrowing from
+## 16. Prior art
 
-- **claudexor** (MIT): per-account credential profiles, rotation only on
-  typed vendor-limit signals, never resumes across accounts, hands off
-  with a continuation packet. Rosie's park-and-hand-off rule follows it.
-- **claw-orchestrator** (MIT): runtime-verified acceptance checks,
-  session hand-off across engines, a ledger, durable workflows.
-- **orch / multi-agent-orchestrator**: append-only event log, pause on
-  quota, reuse sessions.
+Searched on 2026-12-18: the awesome-agent-orchestrators list, GitHub
+repository search, vendor docs, and the READMEs (and Symphony's SPEC.md)
+of the tools that came closest. Star counts and dates are from GitHub
+that day. "Read" means I read the project's own README or spec; anything
+else is from a list entry or an article and is marked inferred.
 
-None of them is a drop-in replacement: Rosie's value is the
-usage-aware scheduler across five subscription accounts on one machine.
+**Bottom line.** No tool does Rosie's whole job: unattended issue-to-PR
+work on one machine, spread across five subscription accounts with a
+plain-code quota scheduler, a cross-vendor reviewer, and David's
+Telegram reports. Two projects are close enough in one part each that
+Rosie should copy their design rather than invent its own (Symphony for
+the loop, xreview for review). Two could sit beside Rosie as phone
+front ends for Codex (Paseo, Happy). The account-pooling proxies are
+out because of the terms. None of this changes the size estimate in
+section 4; it changes what a few modules look like inside.
+
+### 16.1 Issue-to-PR runners (the loop)
+
+| Project | What it is | Verdict |
+|---|---|---|
+| **OpenAI Symphony** (Apache-2.0, 28.5k stars, read) | Watches a Linear board, one workspace per issue, runs Codex through `codex app-server`, watches CI, rebases, retries, returns proof of work. Ships a 2,300-line language-neutral SPEC.md meant to be ported. | **Copy the design, not the code.** Linear-only and Codex-only, Elixir reference build, "engineering preview". Rosie takes from the spec: a repo-owned `WORKFLOW.md` (prompt plus settings, versioned with the code); a reconcile step every tick that rechecks issue state and kills stalled runs (no event for N minutes); retry backoff `min(10s x 2^(n-1), 5 min)`; and its three workspace safety rules (agent runs only in its own workspace, workspace stays under the root, names sanitized). |
+| **Orbi** (AGPL, inferred) | Labeled issue to PR, a separate review session, then merge; one issue per tick; GitHub is the only state store. | Same shape as Rosie, confirms GitHub-as-truth. AGPL, so ideas only. |
+| **Agent Orchestrator** (Composio, now Untrivial-ai; Apache, inferred) | Spawns agents per issue and feeds CI failures and review comments back to them. | Borrow the rule that a red CI run or a new review comment wakes the same coder session. Its npm CLI is frozen at 0.10.0. |
+| **Open Session** (MIT, 428 stars, read) | Self-hosted server with web UI and Slack/Linear/GitHub intake, worktrees, systemd --user, "multiple Codex and Claude subscriptions". | **Avoid for now.** It drives sessions through the Pi engine, not the unmodified `claude` CLI, so using Claude subscriptions through it is a terms risk (section 9). It is also a whole platform to run. |
+| **open-swe** (MIT, 11.3k), **background-agents**, **cyrus**, **no_human** (inferred) | Cloud or Linear-driven coding agents; mostly API-key billed. | Not a fit: API pricing, or a tracker David doesn't use. |
+| **claude-squad** (AGPL, 9k), **vibe-kanban** (Apache, 29k, now community-run), **emdash** (Apache, 6.4k) | Desktop managers for many interactive agents in worktrees. | Not a fit: they help a person juggle sessions; they don't run unattended. |
+
+### 16.2 Cross-vendor review loops
+
+| Project | What it is | Verdict |
+|---|---|---|
+| **xreview / cross-review-loop** (chiaracoetzee, 0 stars, pushed 2026-12-07, read) | Python stdlib only; subscription CLIs (Codex, Claude Code, Antigravity); reviewers sandboxed with bubblewrap; blind round 1, then warm rounds; the implementor records each finding as `fixed`, `rejected` (with a reason and a file:line cite) or `deferred`; a deterministic `ledger.json`; exit codes for converged / needs triage / needs a human. | **Closest match to Rosie's review design. Copy its ledger and triage format.** Rosie's findings table gets its three dispositions and the cite. Its zero-token Codex quota read (the newest local rollout log) is worth copying. Don't depend on it: one author, no users yet, and its Claude quota probe spends a small Haiku turn, where Rosie wants no tokens. |
+| **review-loop** (AppLoidx, MIT), **review-cycle** (glibin, MIT), **claudex** (two projects), **cross-review** for Claude Code (inferred) | Claude-writes, Codex-reviews loops, mostly as plugins or skills inside one interactive session. | Confirms the pattern is common. Nothing to take beyond xreview. |
+| **AgentBridge**, **claude_codex_bridge** (inferred) | Claude Code and Codex as peers that hand work back and forth. | Not needed: Rosie hands off through GitHub and the ledger. |
+
+### 16.3 Account rotation and quota
+
+| Project | What it is | Verdict |
+|---|---|---|
+| **claudexor** (MIT, 547 stars) | Per-account credential profiles, rotates only on a typed vendor limit signal, never resumes a session on another account, hands off with a continuation packet. | **Already the model** for Rosie's park-and-hand-off rule (section 6). |
+| **claw-orchestrator** (MIT, 672 stars, read) | Persistent sessions on many engines behind one API; Claude sessions rotate across accounts at a usage limit; a run is "verified" only when checks the agent didn't write pass, and editing those tests refutes it; per-turn ledger with model, tokens and CLI version. | **Borrow the verification rule**: Rosie's done-check runs the repo's own tests from the base branch's copy, and a diff that edits them needs the reviewer's explicit OK. Too large (swarms, delegation, many engines) to adopt whole. |
+| **ccswap**, **CodexCLI-Rotate** (inferred) | Switch which login a CLI uses, by hand or on a limit. | Rosie does this with `CLAUDE_CONFIG_DIR` / `CODEX_HOME`, which is simpler. |
+| **magpie** (read), **teamclaude**, **claude-rotate** (inferred) | Local gateways that pool subscriptions behind one endpoint, run one vendor's agent on another vendor's plan, and fail over between accounts mid-request. | **Avoid.** Routing subscription logins through a proxy or into another vendor's agent is what section 9 rules out. |
+
+### 16.4 Phone and remote front ends
+
+| Project | What it is | Verdict |
+|---|---|---|
+| **Claude Code Remote Control and Projects** (Anthropic, confirmed) | Already in the plan (section 10a). Covers Claude sessions on every device. | Keep. |
+| **Paseo** (28.4k stars, custom licence, read) | A daemon you run on your own machine (`npm i -g @getpaseo/cli`, works over Tailscale without its relay) with desktop, iOS/Android, web and CLI clients; runs Claude Code, Codex and others as their own CLIs with your credentials; worktrees. | **Worth a back-burner trial on the Spark** as the phone view for Codex sessions, which Remote Control doesn't cover. Not part of Rosie's code. Check the licence first. |
+| **Happy** (MIT, 25.1k stars, read) | Phone app plus `happy claude` / `happy codex` wrappers; end-to-end encrypted; uses your existing subscriptions. | Same role as Paseo, simpler. Pick one of the two if David wants Codex on the phone. |
+| **takopi** (1.1k stars), **ccbot**, **ccgram**, **telecode**, **codexbot**, **aipager** (inferred) | Telegram bridges that chat with Claude or Codex. | Not needed: Rosie's Telegram bot only reports and takes a few commands; it never relays chat to an agent. |
+
+### 16.5 Official vendor pieces
+
+| Piece | Verdict |
+|---|---|
+| Codex GitHub review (confirmed exists) | In the plan as the second reviewer on every PR (section 8). Plan coverage and limits are not documented (section 15). |
+| `anthropics/claude-code-action` (MIT, 10.4k), `openai/codex-action` (Apache, 1.3k), GitHub Agentic Workflows `gh-aw` (MIT, 5.9k) | Run in GitHub Actions, usually on API keys or Actions minutes. Not for the main loop (API pricing). Inferred: claude-code-action can also take a subscription token, which could make it a cheap on-demand `@claude` reviewer later. |
+| `codex app-server` (JSON-RPC over stdio, used by Symphony) | An alternative to `codex exec --json`. Rosie starts with `exec` because one call per turn is simpler; revisit if steering a running turn turns out to matter. |
