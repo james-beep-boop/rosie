@@ -28,7 +28,9 @@ David agreed with every recommendation below on 2026-12-18.
    don't pool, and Rosie tracks each one separately. With `claude-b`
    (Pro, 40% held back), the Claude side is roughly three Pro-sized
    accounts in all, so Claude capacity is the scarce resource and
-   section 6 has Codex code by default. Section 9 suggests a short note
+   section 6 has Codex code by default. David's own experience agrees:
+   the Codex accounts rarely run low, while the Claude ones run out
+   sooner. Section 9 suggests a short note
    to the ARES admin.
 3. **Free resets.** Rosie works out the best moment and tells David on
    Telegram, and he presses Redeem (`/usage` in the Codex CLI). There is
@@ -585,6 +587,7 @@ Confirmed means read in current vendor docs on 2026-12-17/18.
 | Team usage limits are per member | Confirmed | Claude Code docs |
 | Team Standard includes Claude Code at about 1.25x Pro per 5-hour session plus a weekly cap; Premium is 6.25x; nonprofit Team Standard is $8 a seat | Confirmed | [Team plan](https://support.claude.com/en/articles/9266767-what-is-the-claude-team-plan), [Premium seats](https://support.claude.com/en/articles/12004354-how-to-purchase-and-manage-premium-seats), [Claude for Nonprofits](https://claude.com/nonprofits) |
 | ARES `claude-a` and `claude-c` are nonprofit Team Standard seats | Confirmed by David | 2026-12-18 |
+| In practice the Codex accounts last much longer than the Claude accounts | Observed by David, not documented | 2026-12-18 |
 | Remote Control needs a full `claude auth login`, not setup-token | Confirmed (earlier write-up) | Claude Code docs |
 | Unmodified Claude Code binary on own subscription is allowed; Agent SDK with subscription OAuth is not | Confirmed | Claude Code legal and compliance page |
 | GPT-6.2 Astra gets roughly a third of Sol's messages per 5h; API price 4x | Confirmed | OpenAI GPT-6.2 release and Codex pricing pages |
