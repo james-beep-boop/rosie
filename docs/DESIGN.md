@@ -440,8 +440,10 @@ Drop:
 
 **Phase 0, no code (this week).**
 - Turn on Codex code review for Lesson3 and try Claude auto-fix on 3–4
-  PRs. Answer: does auto-fix react to Codex bot comments? Do Codex
-  reviews count against the plan?
+  PRs. Answer: does auto-fix react to Codex bot comments? How many
+  reviews does the separate Code Review allowance cover per week? Keep
+  paid credits for code reviews turned off, so a used-up allowance
+  stops reviews instead of charging.
 - Install `claude-rc.service` so Remote Control survives reboot.
 - Spend the two Codex free resets before 12/25 (agentd can do the coding).
 - Ask the ARES admin the seat questions in section 1.
@@ -528,7 +530,10 @@ Confirmed means read in current vendor docs on 2026-12-17/18.
 | Codex custom agents can set `model`; with nothing set, subagents inherit the parent model | Confirmed | [Codex subagents](https://learn.chatgpt.com/docs/agent-configuration/subagents) |
 | Codex subagents sometimes ignore their configured model | Inferred (community reports) | [OpenAI community thread](https://community.openai.com/t/issue-where-chatgpt-codex-sub-agents-inherit-the-parent-model-instead-of-using-the-model-specified-in-the-agent-configuration/1386539) |
 | Codex GitHub review: `@codex review` or automatic, P0/P1 only, reads `## Code Review Rules` in AGENTS.md | Confirmed | [Codex code review in GitHub](https://learn.chatgpt.com/docs/third-party/github) |
-| Codex GitHub review plans, usage counting, bot triggers, pushing fixes | Not stated in docs | same page |
+| Codex GitHub review draws on a separate "Code Review usage" allowance, not the general Codex limits; reviews run locally (`/review`) count toward the general limits | Confirmed | [Codex pricing FAQ](https://learn.chatgpt.com/docs/pricing) |
+| Size of the Code Review allowance per plan or seat; cost per review | Not published (an April 2026 table said 20 to 50 reviews per 5 hours on Plus; it was removed) | same page; cubic.dev article, 2026-10-10 |
+| When the allowance runs out, the bot refuses with a message about code-review usage limits and offers paid credits; Business workspaces on flexible pricing can buy them | Inferred from user reports and a competitor's article | OpenAI community forum, 2026-09-30 |
+| Codex GitHub review bot triggers, pushing fixes | Not stated in docs | Codex GitHub docs |
 | Codex has no `/simplify`; `/review` reviews the working tree | Confirmed | Codex CLI slash commands docs |
 | Codex banked resets: one-time, expire per offer, redeem via `/usage`, only below 80% remaining | Confirmed | OpenAI help article 20001498 |
 | Codex resets can be redeemed headlessly | Not documented; assume no | same |
