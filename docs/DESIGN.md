@@ -19,9 +19,10 @@ David agreed with every recommendation below on 2026-12-18.
    add-ons, not the engine. See section 8.
 2. **Accounts.** Five: `claude-a` and `claude-c` (David's two ARES
    Claude accounts), `claude-b` (personal Pro), and `gpt-a` and `gpt-b`
-   (ARES ChatGPT Business). Still to confirm: whether `claude-a` and
-   `claude-c` are seats in the same ARES Team org, and whether they are
-   Premium seats (Standard seats have no Claude Code). Section 9 suggests
+   (ARES ChatGPT Business). David confirmed on 2026-12-18 that
+   `claude-a` and `claude-c` are seats in the same ARES Team org, both on
+   the Premium seat type. Team limits are per member, so the two seats
+   don't pool, and Rosie tracks each one separately. Section 9 suggests
    a short note to the ARES admin.
 3. **Free resets.** Rosie works out the best moment and tells David on
    Telegram, and he presses Redeem (`/usage` in the Codex CLI). There is
