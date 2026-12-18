@@ -50,10 +50,11 @@ From Lesson3's `COMPUTING-ENVIRONMENT.md` (read 2026-12-18):
 - **DGX Spark (`jhm-spark`, 128 GB):** runs Rosie under the `agent` user,
   all five CLI logins, the Remote Control server and the optional local
   Qwen4. It is reached as `jhm-spark.tail49b05.ts.net`.
-- **Mac mini M4:** David's main control machine. He reaches Rosie from it
-  through Telegram, the Claude app or `ssh jhm-spark rosie status`.
-- **MacBook Air M5:** runs Hermes. It is another agent harness, so check
-  whether it shares Rosie's accounts (question 8).
+- **Mac mini M4 and MacBook Air M5:** David's main coding machines (the
+  M5 replaces the MacBook Air M2, which is being retired). He reaches
+  Rosie from them through Telegram, the Claude app or `ssh jhm-spark rosie status`.
+- **Hermes** runs on the MacBook Air M5. It is another agent harness, so
+  check whether it shares Rosie's accounts (question 8).
 - **Rock 5B:** serves Lesson3 on port 3001, and its browser is the
   treadmill screen (claude.ai/code works there). The Spark reaches it by
   `ssh rock5b`, over the local network only, so Lesson3 deploy or smoke
@@ -166,11 +167,11 @@ predictions to beat.
 | `github.py` | Issues, branches, draft PRs, checks, comments via `gh api` | 200 |
 | `review.py` | Review request, findings JSON, ledger, disputes, triage hand-off | 200 |
 | `telegram.py` | Questions with buttons, owner-only, outbox | 250 |
-| `reports.py` | `/status`, `/quota` and the 6 AM morning report, ported with the same layout (section 10a) | 500 |
+| `reports.py` | `/status` and `/quota`, rewritten to match today's look; the 6 AM morning report adds its own lines and calls those two (section 10a) | 350 |
 | `local_llm.py` | Optional Qwen4 calls (summaries, provisional review) | 80 |
 | `metrics.py` | Per-task records and weekly report | 70 |
 | `cli.py` | `rosie run/status/pause/resume/answer` | 150 |
-| **Code total** | | **~2,700** |
+| **Code total** | | **~2,550** |
 | Tests | Unit tests for scheduler and parsers, one fake-CLI end-to-end test | ~1,200 |
 | Prompts | planner, coder, reviewer, triage, simplify (Markdown) | ~250 |
 | systemd units, config example | | ~100 |
@@ -180,10 +181,9 @@ reason. For scale, agentd is 20,387 lines of code plus 29,643 of tests,
 so Rosie is roughly a tenth.
 
 This corrects the earlier rough figure of 1,500–2,500 lines including
-tests: the code alone is about 2,700, and with tests the total is about
-4,000. The core loop (`lifecycle.py`) is about 350. About 500 of the code
-is keeping `/status`, `/quota` and the morning report looking exactly as
-they do now.
+tests: the code alone is about 2,550, and with tests the total is about
+3,800. The core loop (`lifecycle.py`) is about 350. About 350 of the code
+keeps `/status`, `/quota` and the morning report looking as they do now.
 
 The Phase 1 slice (section 12) is about 1,200 lines of code.
 
@@ -422,9 +422,10 @@ Port and trim (copy the logic, not the module):
   (2830), `hit_limit` (1785), `park_if_limited` (9134).
 - Account plumbing: `account_env` (3674), login checks, setup-token
   handling, token stripping, the `agent` user isolation.
-- `/status`, `/quota` and the morning report layouts (agentd's
-  `phone_status_text`, `quota_table`, `quota_text`, `digest_text` and
-  their helpers), ported so they look the same (section 10a).
+- The look of `/status`, `/quota` and the morning report. Rosie copies
+  the messages, not agentd's code for them: today's real messages become
+  test fixtures, and new, simpler code is written to match them
+  (section 10a).
 - Telegram outbox, buttons and owner-only check; the `beep-boop-agent`
   bot account; the `approved` label gate.
 - systemd units, Rock watchdog, Kuma, `usage.jsonl` reporting, `/models`
@@ -486,8 +487,13 @@ parent, and closing the parent retires the project.
 **Telegram `/status`, `/quota` and the 6 AM morning report.** These are
 agentd's code, not Telegram features: Telegram only delivers the text,
 buttons and command menu. In agentd they are about 370 lines (`/status`),
-140 (`/quota`) and 1,300 (morning report). Rosie ports the layout code so
-the messages look the same, and keeps the 6 AM time. The report's ops
+140 (`/quota`) and 1,300 (morning report), changed many times. Rosie
+doesn't copy that code. It keeps the messages' look: a few of today's
+real messages are saved as test fixtures, and short new code is written
+to produce the same layout. The 6 AM morning report holds only what is
+unique to it (what needs David, what finished overnight, anything stuck,
+yesterday's usage) and then calls the same `/status` and `/quota` code,
+so each layout lives in one place. The report's ops
 parts (Uptime Kuma, disk, backups, tag audits) stay with the ops scripts
 in section 11, which can post their own lines into the same morning
 message. Parts that belong to agentd's old loop, such as sweeps and round
