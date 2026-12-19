@@ -81,3 +81,65 @@ class GitHubRemote:
             "-f", f"base={candidate.base}", "-F", "draft=true",
             "-f", f"body={candidate.spec}\n\nCloses #{candidate.issue}",
         )
+
+    def issue(self, number: int, approver: str) -> dict:
+        """Read an open issue approved by the configured owner."""
+        issue = self._api(f"issues/{number}")
+        names = {label["name"] for label in issue["labels"]}
+        if issue["state"] != "open" or "pull_request" in issue or not {"rosie", "approved"} <= names:
+            raise PublicationBlocked("Issue must be open and have both rosie and approved labels")
+        pages = self._api(f"issues/{number}/events?per_page=100", "--paginate", "--slurp")
+        events = [event for page in pages for event in page
+                  if event.get("label", {}).get("name") == "approved"
+                  and event["event"] in ("labeled", "unlabeled")]
+        last = max(events, key=lambda event: event["id"], default={})
+        if (last.get("event") != "labeled"
+                or (last.get("actor") or {}).get("login", "").casefold() != approver.casefold()):
+            raise PublicationBlocked("The current approved label must come from the configured owner")
+        return issue
+
+    def incomplete_dependencies(self, number: int) -> list[int]:
+        """Find GitHub dependencies that have not been closed as completed."""
+        pages = self._api(
+            f"issues/{number}/dependencies/blocked_by?per_page=100", "--paginate", "--slurp",
+        )
+        return [issue["number"] for page in pages for issue in page
+                if issue["state"] != "closed" or issue.get("state_reason") != "completed"]
+
+    def check_results(self, sha: str):
+        """Read status contexts and check runs for precisely this commit."""
+        from .readiness import CheckResult
+
+        pages = self._api(f"commits/{sha}/statuses?per_page=100", "--paginate", "--slurp")
+        statuses = [status for page in pages for status in page]
+        runs = self._api(
+            f"commits/{sha}/check-runs?per_page=100&filter=latest", "--paginate", "--slurp",
+        )
+        checks = [run for page in runs for run in page["check_runs"]]
+        results = {}
+        for status in sorted(statuses, key=lambda status: status["id"]):
+            results[status["context"]] = status["state"] == "success"
+        for run in sorted(checks, key=lambda run: run["id"]):
+            if run["head_sha"] == sha:
+                results[run["name"]] = run["status"] == "completed" and run["conclusion"] == "success"
+        return tuple(CheckResult(name, sha, passed) for name, passed in results.items())
+
+    def mark_ready(self, candidate: Candidate, number: int) -> None:
+        """Verify the head immediately around the GitHub readiness transition."""
+        pr = self.pull_request(candidate.branch)
+        if not pr or pr.number != number or pr.state != "open" or pr.head_sha != candidate.sha:
+            raise PublicationBlocked("PR changed before readiness could be recorded")
+        if not pr.draft:
+            return
+        self._run(
+            "gh", "pr", "ready", str(number), "--repo", self.repo,
+        )
+        current = self.pull_request(candidate.branch)
+        if not current or current.number != number or current.state != "open":
+            raise PublicationBlocked("PR changed while marking it ready")
+        if current.head_sha != candidate.sha:
+            if not current.draft:
+                self._run("gh", "pr", "ready", str(number), "--undo", "--repo", self.repo)
+            raise PublicationBlocked("PR head changed while marking it ready")
+        if current.draft:
+            raise PublicationBlocked("GitHub still shows the PR as a draft")

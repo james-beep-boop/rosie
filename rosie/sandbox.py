@@ -51,7 +51,8 @@ def _verify_worktree(worktree: Path, candidate_sha: str) -> None:
         raise CheckBoundaryError("Worktree contains tracked changes")
 
 
-def _sandbox_command(worktree: Path, scratch: Path, check: LocalCheck) -> list[str]:
+def _sandbox_command(worktree: Path, scratch: Path, check: LocalCheck,
+                     dependencies: tuple[tuple[Path, str], ...] = ()) -> list[str]:
     command = [
         "bwrap", "--unshare-all", "--unshare-user", "--die-with-parent",
         "--cap-drop", "ALL", "--clearenv", "--proc", "/proc", "--dev", "/dev",
@@ -64,6 +65,10 @@ def _sandbox_command(worktree: Path, scratch: Path, check: LocalCheck) -> list[s
         "--bind", str(scratch), "/scratch",
         "--bind", str(worktree), "/work",
         "--ro-bind", str(scratch / ".git-mask"), "/work/.git",
+    ))
+    for source, target in dependencies:
+        command.extend(("--ro-bind", str(source), f"/work/{target}"))
+    command.extend((
         "--setenv", "PATH", "/usr/local/bin:/usr/bin:/bin",
         "--setenv", "HOME", "/scratch",
         "--setenv", "TMPDIR", "/tmp",
@@ -73,7 +78,8 @@ def _sandbox_command(worktree: Path, scratch: Path, check: LocalCheck) -> list[s
     return command
 
 
-def run_local_check(worktree: Path, candidate_sha: str, check: LocalCheck) -> LocalCheckRun:
+def run_local_check(worktree: Path, candidate_sha: str, check: LocalCheck, *,
+                    dependencies: tuple[tuple[Path, str], ...] = ()) -> LocalCheckRun:
     """Return evidence only after verifying the candidate before and after the check."""
     worktree = worktree.resolve(strict=True)
     _verify_worktree(worktree, candidate_sha)
@@ -84,7 +90,7 @@ def run_local_check(worktree: Path, candidate_sha: str, check: LocalCheck) -> Lo
         with tempfile.TemporaryFile() as output:
             try:
                 with subprocess.Popen(
-                    _sandbox_command(worktree, scratch, check), cwd=worktree,
+                    _sandbox_command(worktree, scratch, check, dependencies), cwd=worktree,
                     stdin=subprocess.DEVNULL, stdout=output, stderr=subprocess.STDOUT,
                     start_new_session=True, env={"PATH": "/usr/bin:/bin"},
                 ) as process:
