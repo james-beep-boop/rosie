@@ -1,0 +1,145 @@
+"""GitHub publication adapter. Only Rosie's supervisor uses this adapter."""
+
+import json
+import os
+import re
+import subprocess
+from pathlib import Path
+from urllib.parse import quote, urlencode
+
+from .publication import Candidate, PublicationBlocked, PullRequest
+
+SHA = re.compile(r"[0-9a-f]{40}")
+
+
+class GitHubRemote:
+    def __init__(self, repo: str, checkout: Path, timeout: float = 60):
+        if not re.fullmatch(r"[-\w.]+/[-\w.]+", repo):
+            raise ValueError("Expected GitHub repository in owner/name form")
+        self.repo = repo
+        self.checkout = checkout
+        self.timeout = timeout
+
+    def _run(self, *args: str) -> str:
+        result = subprocess.run(
+            args, cwd=self.checkout, check=True, capture_output=True,
+            text=True, timeout=self.timeout, stdin=subprocess.DEVNULL,
+            env={**os.environ, "GIT_TERMINAL_PROMPT": "0", "GH_PROMPT_DISABLED": "1"},
+        )
+        return result.stdout
+
+    def _api(self, endpoint: str, *args: str):
+        return json.loads(self._run(
+            "gh", "api", "--hostname", "github.com",
+            f"repos/{self.repo}/{endpoint}", *args
+        ))
+
+    def head(self, branch: str) -> str | None:
+        ref = f"refs/heads/{branch}"
+        matches = self._api(f"git/matching-refs/heads/{quote(branch, safe='/')}")
+        return next((item["object"]["sha"] for item in matches if item["ref"] == ref), None)
+
+    def push(self, candidate: Candidate) -> None:
+        if candidate.repo != self.repo or not SHA.fullmatch(candidate.sha):
+            raise ValueError("Candidate must belong to this repo and name a full commit SHA")
+        previous = candidate.previous_sha
+        if previous is not None:
+            if not SHA.fullmatch(previous):
+                raise ValueError("Expected previous head to be a full commit SHA")
+            self._run("git", "merge-base", "--is-ancestor", previous, candidate.sha)
+        ref = f"refs/heads/{candidate.branch}"
+        self._run(
+            "git", "-c", "push.followTags=false", "push",
+            f"--force-with-lease={ref}:{previous or ''}",
+            f"https://github.com/{self.repo}.git", f"{candidate.sha}:{ref}",
+        )
+
+    def pull_request(self, branch: str) -> PullRequest | None:
+        query = urlencode({"state": "all", "head": f"{self.repo.split('/')[0]}:{branch}"})
+        matches = self._api(f"pulls?{query}")
+        same_repo = [
+            item for item in matches
+            if item["head"]["ref"] == branch and item["head"]["repo"]
+            and item["head"]["repo"]["full_name"].lower() == self.repo.lower()
+        ]
+        if len(same_repo) > 1:
+            raise PublicationBlocked("More than one PR exists for the task branch")
+        if not same_repo:
+            return None
+        item = same_repo[0]
+        return PullRequest(
+            item["number"], item["base"]["ref"], item["head"]["sha"],
+            item["state"], item["draft"],
+        )
+
+    def create_draft(self, candidate: Candidate) -> None:
+        if candidate.repo != self.repo:
+            raise ValueError("Candidate belongs to a different repository")
+        self._api(
+            "pulls", "--method", "POST",
+            "-f", f"title={candidate.title}", "-f", f"head={candidate.branch}",
+            "-f", f"base={candidate.base}", "-F", "draft=true",
+            "-f", f"body={candidate.spec}\n\nCloses #{candidate.issue}",
+        )
+
+    def issue(self, number: int, approver: str) -> dict:
+        """Read an open issue approved by the configured owner."""
+        issue = self._api(f"issues/{number}")
+        names = {label["name"] for label in issue["labels"]}
+        if issue["state"] != "open" or "pull_request" in issue or not {"rosie", "approved"} <= names:
+            raise PublicationBlocked("Issue must be open and have both rosie and approved labels")
+        pages = self._api(f"issues/{number}/events?per_page=100", "--paginate", "--slurp")
+        events = [event for page in pages for event in page
+                  if event.get("label", {}).get("name") == "approved"
+                  and event["event"] in ("labeled", "unlabeled")]
+        last = max(events, key=lambda event: event["id"], default={})
+        if (last.get("event") != "labeled"
+                or (last.get("actor") or {}).get("login", "").casefold() != approver.casefold()):
+            raise PublicationBlocked("The current approved label must come from the configured owner")
+        return issue
+
+    def incomplete_dependencies(self, number: int) -> list[int]:
+        """Find GitHub dependencies that have not been closed as completed."""
+        pages = self._api(
+            f"issues/{number}/dependencies/blocked_by?per_page=100", "--paginate", "--slurp",
+        )
+        return [issue["number"] for page in pages for issue in page
+                if issue["state"] != "closed" or issue.get("state_reason") != "completed"]
+
+    def check_results(self, sha: str):
+        """Read status contexts and check runs for precisely this commit."""
+        from .readiness import CheckResult
+
+        pages = self._api(f"commits/{sha}/statuses?per_page=100", "--paginate", "--slurp")
+        statuses = [status for page in pages for status in page]
+        runs = self._api(
+            f"commits/{sha}/check-runs?per_page=100&filter=latest", "--paginate", "--slurp",
+        )
+        checks = [run for page in runs for run in page["check_runs"]]
+        results = {}
+        for status in sorted(statuses, key=lambda status: status["id"]):
+            results[status["context"]] = status["state"] == "success"
+        for run in sorted(checks, key=lambda run: run["id"]):
+            if run["head_sha"] == sha:
+                results[run["name"]] = run["status"] == "completed" and run["conclusion"] == "success"
+        return tuple(CheckResult(name, sha, passed) for name, passed in results.items())
+
+    def mark_ready(self, candidate: Candidate, number: int) -> None:
+        """Verify the head immediately around the GitHub readiness transition."""
+        pr = self.pull_request(candidate.branch)
+        if not pr or pr.number != number or pr.state != "open" or pr.head_sha != candidate.sha:
+            raise PublicationBlocked("PR changed before readiness could be recorded")
+        if not pr.draft:
+            return
+        self._run(
+            "gh", "pr", "ready", str(number), "--repo", self.repo,
+        )
+        current = self.pull_request(candidate.branch)
+        if not current or current.number != number or current.state != "open":
+            raise PublicationBlocked("PR changed while marking it ready")
+        if current.head_sha != candidate.sha:
+            if not current.draft:
+                self._run("gh", "pr", "ready", str(number), "--undo", "--repo", self.repo)
+            raise PublicationBlocked("PR head changed while marking it ready")
+        if current.draft:
+            raise PublicationBlocked("GitHub still shows the PR as a draft")

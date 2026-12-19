@@ -1,2 +1,73 @@
-# rosie
-Jetson family helper
+# Rosie
+
+Rosie runs one approved GitHub issue through Codex coding, local checks,
+Claude review, and a draft PR. The pilot is invoked manually. See
+[the design](docs/DESIGN.md) for the later daemon and scheduler.
+
+## Lesson3 pilot
+
+On the Spark, use the unprivileged `rosie` account. Install Rosie with
+`python3 -m pip install .` in a virtual environment, or use
+`python3 -m rosie` from this checkout. Python 3.11+, Git, GitHub CLI,
+Bubblewrap, and standalone Codex and Claude Code executables are required.
+Use one signed-in subscription profile per vendor. Store only the CLI's
+own files in its profile. Configure GitHub credentials for the
+supervisor using the pilot repository's bot. The model processes get
+separate mounts and do not inherit the supervisor environment.
+
+Save a pilot configuration at `~/.config/rosie/pilot.toml`. Set the
+paths to the actual installations and a separate Lesson3 clone. The
+Lesson3 workflow's aggregate required check is `gate`.
+
+```toml
+repo = "james-beep-boop/Lesson3"
+base = "main"
+approver = "james-beep-boop"
+checkout = "~/src/Lesson3"
+ci = ["gate"]
+test_paths = ["app/tests/"]
+
+[vendor]
+codex = "/usr/local/bin/codex"
+claude = "/usr/local/bin/claude"
+codex_home = "~/.config/rosie/codex"
+claude_home = "~/.config/rosie/claude"
+
+[[checks]]
+name = "unit"
+argv = ["npm", "--prefix", "app", "run", "test:unit"]
+timeout = 600
+
+[[dependencies]]
+source = "~/src/Lesson3/app/node_modules"
+target = "app/node_modules"
+```
+
+For this configuration, provision native Node 24 and install the
+dependencies separately in the Lesson3 clone using the project's
+documented setup. Rosie mounts the dependency tree read-only into its
+check worktree. Docker-based integration checks run through Lesson3's
+GitHub gate. The check sandbox has no Docker socket or network.
+
+Once #960 has `rosie` and owner-applied `approved` labels and both
+vendor accounts have headroom, run:
+
+```sh
+rosie run 960
+```
+
+Repeat the command once CI finishes. It reuses its candidate and PR.
+A pending check or blocking finding leaves the PR in draft and prints
+the reason. Successful readiness prints the PR link for human review.
+State, findings, and bounded check output are under
+`~/.local/state/rosie` by default. If main or the task branch moves,
+the command stops for inspection. Use a fresh pilot issue or coordinate
+the branch with the operator before proceeding.
+
+The pilot uses a fixed Codex/Claude pair. Verify the pair's headroom
+before starting a live run. Claude reviews the candidate and the isolated
+check results using read-only tools. The pilot prints status to the
+terminal. Automated quota selection, reviewer-initiated test execution,
+and Telegram delivery are follow-up work.
+
+Run the local tests with `python3 -m unittest discover -s tests -v`.
