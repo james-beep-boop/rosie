@@ -72,13 +72,84 @@ class PilotTests(unittest.TestCase):
         self.remote = GitHub(self.base)
         self.models = Models()
         self.passed = True
+        self.checked = []
 
     def run_pilot(self):
         def local(checkout, sha, check):
             self.assertEqual(git(checkout, "rev-parse", "HEAD").strip(), sha)
+            self.checked.append(sha)
             return LocalCheckRun(CheckResult(check.name, sha, self.passed), "test output",
                                  None if self.passed else "failed")
         return Pilot(self.config, self.remote, self.models, local).run(960)
+
+    def advance_main(self, path="upstream.txt"):
+        (self.checkout / path).write_text("another change on main\n")
+        git(self.checkout, "add", "--", path)
+        git(self.checkout, "commit", "-m", "Upstream change")
+        self.remote.base = git(self.checkout, "rev-parse", "HEAD").strip()
+        return self.remote.base
+
+    def test_moving_main_refreshes_draft_and_requires_new_checks_and_review(self):
+        self.run_pilot()
+        original = self.remote.branch_head
+        self.remote.green.add(original)
+        base = self.advance_main()
+        self.assertEqual(self.run_pilot(), (23, ("Required CI check needs a pass: unit",)))
+        head = self.remote.branch_head
+        self.assertEqual(git(self.checkout, "show", "-s", "--format=%P", head).split(),
+                         [original, base])
+        self.assertEqual(self.checked, [original, head])
+        self.assertEqual(self.models.sessions, [None])
+        self.assertEqual(self.models.reviews, 2)
+        self.assertEqual(self.remote.creates, 1)
+        self.assertEqual(self.remote.ready, [])
+        self.remote.green.add(head)
+        self.assertEqual(self.run_pilot(), (23, ()))
+        self.assertEqual(self.remote.ready, [(head, 23)])
+
+    def test_conflicting_base_does_not_update_the_draft(self):
+        self.run_pilot()
+        original = self.remote.branch_head
+        self.advance_main("app/poll.txt")
+        with self.assertRaisesRegex(PublicationBlocked, "new base conflicts"):
+            self.run_pilot()
+        self.assertEqual(self.remote.branch_head, original)
+        self.assertEqual(self.remote.pushes, 1)
+        self.assertEqual(self.models.reviews, 1)
+
+    def test_base_recovery_does_not_overwrite_an_independent_push(self):
+        self.run_pilot()
+        self.advance_main()
+        self.remote.branch_head = "f" * 40
+        with self.assertRaisesRegex(PublicationBlocked, "moved independently"):
+            self.run_pilot()
+        self.assertEqual(self.remote.branch_head, "f" * 40)
+        self.assertEqual(self.remote.pushes, 1)
+
+    def test_repair_after_base_refresh_resumes_coder_session(self):
+        self.run_pilot()
+        base = self.advance_main()
+        self.models.reviews = 0
+        self.models.findings = [{"severity": "P1", "path": "app/poll.txt", "scenario": "Regression"}]
+        self.run_pilot()
+        self.assertEqual(self.models.sessions, [None, "session-1"])
+        head = self.remote.branch_head
+        self.assertEqual(git(self.checkout, "show", f"{head}:upstream.txt"), "another change on main\n")
+        git(self.checkout, "merge-base", "--is-ancestor", base, head)
+        self.assertEqual(self.remote.creates, 1)
+
+    def test_base_recovery_reconciles_an_interrupted_push(self):
+        self.run_pilot()
+        self.advance_main()
+        self.remote.interrupt_after = "push"
+        with self.assertRaisesRegex(ConnectionError, "Lost push"):
+            self.run_pilot()
+        recovered = self.remote.branch_head
+        self.remote.interrupt_after = None
+        self.run_pilot()
+        self.assertEqual(self.remote.branch_head, recovered)
+        self.assertEqual((self.remote.pushes, self.remote.creates), (2, 1))
+        self.assertEqual(self.models.sessions, [None])
 
     def test_recovers_from_lost_writes_and_waits_for_current_head_ci(self):
         self.remote.interrupt_after = "push"

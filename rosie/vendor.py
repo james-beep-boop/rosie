@@ -63,31 +63,69 @@ class Vendors:
                 or Path.home().resolve() in (self.codex_home, self.claude_home)):
             raise ValueError("Use separate, dedicated profile directories for Codex and Claude")
 
+    def _command(self, binary, profile, variable, worktree, scratch, args):
+        """Build the same isolation boundary for auth probes and model turns."""
+        mask = scratch / "git-mask"
+        mask.touch()
+        argv = [
+            "bwrap", "--unshare-all", "--unshare-user", "--share-net",
+            "--die-with-parent", "--cap-drop", "ALL", "--clearenv",
+            "--proc", "/proc", "--dev", "/dev",
+        ]
+        for path in ("/usr", "/bin", "/lib", "/lib64",
+                     "/etc/hosts", "/etc/resolv.conf", "/etc/ssl/certs"):
+            if Path(path).exists():
+                argv.extend(("--ro-bind", path, path))
+        argv.extend((
+            "--ro-bind", str(binary), "/model-cli",
+            "--bind", str(scratch), "/tmp",
+            "--bind", str(profile), "/profile",
+            "--bind", str(worktree), "/workspace",
+            "--ro-bind", str(mask), "/workspace/.git",
+            "--setenv", variable, "/profile", "--setenv", "HOME", "/tmp",
+            "--setenv", "PATH", "/usr/local/bin:/usr/bin:/bin",
+            "--setenv", "LANG", "C.UTF-8", "--chdir", "/workspace",
+            "--", "/model-cli", *args,
+        ))
+        return argv
+
+    def check_auth(self, worktree):
+        """Verify both configured subscription profiles inside their sandboxes."""
+        probes = (
+            ("Codex", self.codex, self.codex_home, "CODEX_HOME",
+             ("-c", 'forced_login_method="chatgpt"', "login", "status")),
+            ("Claude", self.claude, self.claude_home, "CLAUDE_CONFIG_DIR",
+             ("auth", "status", "--json")),
+        )
+        for name, binary, profile, variable, args in probes:
+            with tempfile.TemporaryDirectory(prefix="rosie-auth-") as temp:
+                result = subprocess.run(
+                    self._command(binary, profile, variable, worktree, Path(temp), args),
+                    cwd=worktree, stdin=subprocess.DEVNULL, capture_output=True,
+                    text=True, errors="replace", timeout=30, env={"PATH": "/usr/bin:/bin"},
+                )
+            if result.returncode:
+                sandbox_error = next((line for line in result.stderr.splitlines()
+                                      if line.startswith("bwrap:")), "")
+                raise RuntimeError(
+                    f"{name} login probe failed" + (f" ({sandbox_error})" if sandbox_error else "")
+                )
+            if name == "Codex":
+                signed_in = "logged in using chatgpt" in (result.stdout + result.stderr).casefold()
+            else:
+                try:
+                    status = json.loads(result.stdout)
+                except ValueError:
+                    status = None
+                signed_in = (isinstance(status, dict) and status.get("loggedIn") is True
+                             and status.get("authMethod") == "claude.ai")
+            if not signed_in:
+                raise RuntimeError(f"{name} is not signed in with its subscription profile")
+
     def _events(self, binary, profile, variable, worktree, args, prompt, on_event=None):
         with tempfile.TemporaryDirectory(prefix="rosie-model-") as temp:
             scratch = Path(temp)
-            mask = scratch / "git-mask"
-            mask.touch()
-            argv = [
-                "bwrap", "--unshare-all", "--unshare-user", "--share-net",
-                "--die-with-parent", "--cap-drop", "ALL", "--clearenv",
-                "--proc", "/proc", "--dev", "/dev",
-            ]
-            for path in ("/usr", "/bin", "/lib", "/lib64",
-                         "/etc/hosts", "/etc/resolv.conf", "/etc/ssl/certs"):
-                if Path(path).exists():
-                    argv.extend(("--ro-bind", path, path))
-            argv.extend((
-                "--ro-bind", str(binary), "/model-cli",
-                "--bind", str(scratch), "/tmp",
-                "--bind", str(profile), "/profile",
-                "--bind", str(worktree), "/workspace",
-                "--ro-bind", str(mask), "/workspace/.git",
-                "--setenv", variable, "/profile", "--setenv", "HOME", "/tmp",
-                "--setenv", "PATH", "/usr/local/bin:/usr/bin:/bin",
-                "--setenv", "LANG", "C.UTF-8", "--chdir", "/workspace",
-                "--", "/model-cli", *args,
-            ))
+            argv = self._command(binary, profile, variable, worktree, scratch, args)
             with tempfile.TemporaryFile() as err, tempfile.TemporaryFile() as stdin:
                 stdin.write(prompt.encode())
                 stdin.seek(0)

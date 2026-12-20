@@ -3,6 +3,7 @@
 import fcntl
 import hashlib
 import json
+import os
 import re
 import sqlite3
 import subprocess
@@ -19,7 +20,7 @@ def git(path, *args):
     return subprocess.run(
         ("git", "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", *args),
         cwd=path, stdin=subprocess.DEVNULL, capture_output=True,
-        text=True, check=True, timeout=120,
+        text=True, check=True, timeout=120, env={**os.environ, "GIT_TERMINAL_PROMPT": "0"},
     ).stdout
 
 
@@ -36,9 +37,10 @@ def allowed_paths(body):
     return paths
 
 
-def guard_scope(checkout, base, paths):
+def guard_scope(checkout, base, paths, *, candidate=None):
     """Reject a staged or committed path outside the approved issue scope."""
-    files = git(checkout, "diff", "--cached", "--name-only", "--no-renames", "-z", base)
+    refs = (base, candidate) if candidate else ("--cached", base)
+    files = git(checkout, "diff", "--name-only", "--no-renames", "-z", *refs, "--")
     for changed in files.rstrip("\0").split("\0"):
         if changed and not any(changed == path or changed.startswith(path + "/") for path in paths):
             raise PublicationBlocked(f"Candidate changes a path outside Allowed paths: {changed}")
@@ -59,6 +61,19 @@ def _precheck_worktree(repo, path, sha):
     worktree(repo, path, sha)
     if git(path, "status", "--porcelain", "--untracked-files=no"):
         raise PublicationBlocked(f"Unexpected tracked changes at {path}")
+
+
+def green_base(config, remote, sha):
+    """Require the configured CI on the selected base and fetch it by commit."""
+    if not sha:
+        raise PublicationBlocked("The configured base branch is missing")
+    if not set(config.ci) <= {r.name for r in remote.check_results(sha) if r.passed}:
+        raise PublicationBlocked("Required CI checks on the base must be green")
+    try:
+        git(config.checkout, "cat-file", "-e", f"{sha}^{{commit}}")
+    except subprocess.CalledProcessError:
+        git(config.checkout, "fetch", "--no-tags",
+            f"https://github.com/{config.repo}.git", sha)
 
 
 class Pilot:
@@ -115,23 +130,13 @@ class Pilot:
         folder = self.cfg.state / "worktrees" / f"{key}-{number}"
         folder.mkdir(mode=0o700, parents=True, exist_ok=True)
         coder = folder / "coder"
-        current_base = self.remote.head(self.cfg.base)
-        if not current_base:
-            raise PublicationBlocked("The configured base branch is missing")
         if not state:
-            base_checks = self.remote.check_results(current_base)
-            if not set(self.cfg.ci) <= {r.name for r in base_checks if r.passed}:
-                raise PublicationBlocked("Required CI checks on the base must be green")
-            try:
-                git(self.cfg.checkout, "cat-file", "-e", f"{current_base}^{{commit}}")
-            except subprocess.CalledProcessError:
-                git(self.cfg.checkout, "fetch", "--no-tags",
-                    f"https://github.com/{self.cfg.repo}.git", current_base)
+            current_base = self.remote.head(self.cfg.base)
+            green_base(self.cfg, self.remote, current_base)
             self._save(number, base=current_base, spec=spec, title=issue["title"])
             state = self._load(db, number)
         if (state["spec"], state["title"]) != (spec, issue["title"]):
             raise PublicationBlocked("The issue changed after this task started")
-        base = state["base"]
         checknames = tuple(check.name for check in self.cfg.checks)
         journal = PublicationJournal(db)
         while True:
@@ -139,6 +144,10 @@ class Pilot:
             if not sha:
                 sha = self._code(number, state, coder, paths)
                 state = self._load(db, number)
+            base = state["base"]
+            if self._recover_base(number, state, paths):
+                state = self._load(db, number)
+                continue
             candidate = Candidate(self.cfg.repo, number, self.cfg.base, sha, issue["title"],
                                   spec, state.get("previous"))
             if "local" not in state or state["local_sha"] != sha:
@@ -154,7 +163,7 @@ class Pilot:
                 self._save(number, local=local, local_sha=sha)
                 state = self._load(db, number)
             if self.remote.head(self.cfg.base) != base:
-                raise PublicationBlocked("Base moved during the pilot; inspect before continuing")
+                continue
             self._confirm_approval(number, state)
             pr = publish(candidate, self.remote, journal)
             self._save(number, pr=pr.number)
@@ -181,6 +190,8 @@ class Pilot:
                 self._save(number, review=review, review_sha=sha,
                            ledger=[*state.get("ledger", []), {"sha": sha, **review}])
                 state = self._load(db, number)
+            if self.remote.head(self.cfg.base) != base:
+                continue
             findings = state["review"]["findings"]
             if findings and not state.get("repair_used"):
                 self._save(number, previous=sha, candidate=None, turn_completed=False,
@@ -198,11 +209,48 @@ class Pilot:
             )
             if not blockers:
                 if self.remote.head(self.cfg.base) != base:
-                    raise PublicationBlocked("Base moved during the pilot; inspect before continuing")
+                    continue
                 self._confirm_approval(number, state)
                 self.remote.mark_ready(candidate, pr.number)
                 self._save(number, verified_sha=sha)
             return pr.number, blockers
+
+    def _recover_base(self, number, state, paths):
+        """Integrate a green base into a draft candidate without rewriting its history."""
+        base = self.remote.head(self.cfg.base)
+        if base == state["base"]:
+            return False
+        sha = state["candidate"]
+        branch = f"rosie/{number}"
+        pr = self.remote.pull_request(branch)
+        if pr is not None and (pr.state != "open" or not pr.draft or pr.base != self.cfg.base):
+            raise PublicationBlocked("Base moved after the PR left draft or changed its target")
+        previous = self.remote.head(branch)
+        if previous not in (sha, state.get("previous")):
+            raise PublicationBlocked("Task branch moved independently; inspect before updating its base")
+        green_base(self.cfg, self.remote, base)
+        checkout = self.cfg.checkout
+        try:
+            git(checkout, "merge-base", "--is-ancestor", state["base"], base)
+        except subprocess.CalledProcessError as exc:
+            if exc.returncode != 1:
+                raise
+            raise PublicationBlocked("The base branch was rewritten; inspect before continuing") from exc
+        try:
+            tree = git(checkout, "merge-tree", "--write-tree", sha, base).strip()
+        except subprocess.CalledProcessError as exc:
+            if exc.returncode != 1:
+                raise
+            raise PublicationBlocked("The new base conflicts with the candidate; the draft is unchanged") from exc
+        if tree == git(checkout, "rev-parse", f"{base}^{{tree}}").strip():
+            raise PublicationBlocked("The new base already contains the candidate changes; inspect the issue")
+        integrated = git(checkout, "commit-tree", tree, "-p", sha, "-p", base,
+                         "-m", f"Integrate {self.cfg.base} into Rosie candidate for #{number}").strip()
+        guard_scope(checkout, base, paths, candidate=integrated)
+        self._save(number, base=base, candidate=integrated, previous=previous,
+                   coder_recovery_from=state.get("coder_recovery_from") or sha,
+                   verified_sha=None)
+        return True
 
     def _confirm_approval(self, number, state):
         issue = self.remote.issue(number, self.cfg.approver)
@@ -214,6 +262,10 @@ class Pilot:
         if not coder.exists():
             worktree(self.cfg.checkout, coder, start)
         head = git(coder, "rev-parse", "HEAD").strip()
+        if head != start and head == state.get("coder_recovery_from"):
+            _precheck_worktree(self.cfg.checkout, coder, head)
+            git(coder, "reset", "--keep", start)
+            head = start
         if head != start:
             parent = git(coder, "show", "-s", "--format=%P", head).strip()
             marker = git(coder, "show", "-s", "--format=%B", head)
@@ -221,7 +273,7 @@ class Pilot:
                     or f"Rosie-task: {self.cfg.repo}#{number}" not in marker.splitlines()):
                 raise PublicationBlocked("Coder worktree moved unexpectedly")
             guard_scope(coder, state["base"], paths)
-            self._save(number, candidate=head)
+            self._save(number, candidate=head, coder_recovery_from=None)
             return head
 
         if not state.get("turn_completed"):
@@ -242,7 +294,7 @@ class Pilot:
         git(coder, "commit", "-m", f"Rosie candidate for #{number}",
             "-m", f"Rosie-task: {self.cfg.repo}#{number}")
         sha = git(coder, "rev-parse", "HEAD").strip()
-        self._save(number, candidate=sha)
+        self._save(number, candidate=sha, coder_recovery_from=None)
         return sha
 
     def _existing_tests_changed(self, reviewed, base, sha):

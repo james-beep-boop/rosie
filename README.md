@@ -49,20 +49,29 @@ documented setup. Rosie mounts the dependency tree read-only into its
 check worktree. Docker-based integration checks run through Lesson3's
 GitHub gate. The check sandbox has no Docker socket or network.
 
-Once #960 has `rosie` and owner-applied `approved` labels and both
-vendor accounts have headroom, run:
+Before approving the pilot issue, run `rosie preflight` (or
+`python3 -m rosie preflight` from this checkout). It checks the current
+base CI, Git identity and push access using a dry run, both subscription
+logins inside their sandboxes, and the configured local checks in a
+disposable worktree. It sends no model prompts and changes no GitHub
+issues, branches, or PRs. Check both accounts' remaining usage separately.
+
+Once Lesson3 #1056 has the `rosie` label and then an owner-applied
+`approved` label, run:
 
 ```sh
-rosie run 960
+rosie run 1056
 ```
 
 Repeat the command once CI finishes. It reuses its candidate and PR.
 A pending check or blocking finding leaves the PR in draft and prints
 the reason. Successful readiness prints the PR link for human review.
 State, findings, and bounded check output are under
-`~/.local/state/rosie` by default. If main or the task branch moves,
-the command stops for inspection. Use a fresh pilot issue or coordinate
-the branch with the operator before proceeding.
+`~/.local/state/rosie` by default. If main advances while the PR is a
+draft, Rosie waits for green base CI, integrates main into the candidate,
+and reruns local checks and Claude review. The updated head needs fresh
+CI. A merge conflict, a rewritten main, or an independent push to the PR
+branch stops the run for inspection.
 
 The pilot uses a fixed Codex/Claude pair. Verify the pair's headroom
 before starting a live run. Claude reviews the candidate and the isolated
