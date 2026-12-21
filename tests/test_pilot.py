@@ -206,6 +206,25 @@ class PilotTests(unittest.TestCase):
         self.assertEqual(self.models.sessions, [None, "session-1"])
         self.assertEqual(self.remote.pushes, 1)
 
+    def test_retry_recovers_old_empty_turn_without_losing_the_session(self):
+        def empty_turn(path, prompt, session, save_session):
+            save_session("session-1")
+            return ""
+
+        original = self.models.code
+        self.models.code = empty_turn
+        with self.assertRaisesRegex(PublicationBlocked, "no new tracked changes"):
+            self.run_pilot()
+
+        with sqlite3.connect(self.config.state / "pilot.sqlite3") as db:
+            db.execute("""UPDATE pilot SET data = json_remove(
+                json_set(data, '$.turn_completed', json('true')), '$.coder_message'
+            )""")
+        self.models.code = original
+        self.run_pilot()
+        self.assertEqual(self.models.sessions, ["session-1"])
+        self.assertEqual(self.remote.pushes, 1)
+
     def test_declines_blocked_issue_before_coding(self):
         self.remote.blocked = [959]
         with self.assertRaisesRegex(PublicationBlocked, "blocked by 959"):

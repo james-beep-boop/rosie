@@ -7,6 +7,27 @@ from rosie.vendor import Vendors, parse_review
 
 
 class VendorTests(unittest.TestCase):
+    def test_codex_helpers_remain_next_to_the_sandboxed_binary(self):
+        with TemporaryDirectory() as temp:
+            root = Path(temp)
+            for name in ("bin", "codex-home", "claude-home", "scratch"):
+                (root / name).mkdir()
+            for name in ("codex", "claude", "codex-code-mode-host", "codex-exec-server", "private"):
+                (root / "bin" / name).touch()
+            runner = Vendors(root / "bin/codex", root / "bin/claude",
+                             root / "codex-home", root / "claude-home", 1)
+            args = runner._command(runner.codex, runner.codex_home, "CODEX_HOME",
+                                   root, root / "scratch", ("--help",))
+            for name in ("codex", "codex-code-mode-host", "codex-exec-server"):
+                mount = args.index(f"/model-bin/{name}")
+                self.assertEqual(args[mount - 2:mount], ["--ro-bind", str(root / "bin" / name)])
+            self.assertEqual(args[-3:], ["--", "/model-bin/codex", "--help"])
+            self.assertNotIn(str(root / "bin"), args)
+            self.assertNotIn(str(root / "bin/private"), args)
+            claude = runner._command(runner.claude, runner.claude_home, "CLAUDE_CONFIG_DIR",
+                                     root, root / "scratch", ("--help",))
+            self.assertNotIn("/model-bin/codex-code-mode-host", claude)
+
     def test_malformed_review_is_distinct_from_no_findings(self):
         good = {"type": "result", "subtype": "success", "is_error": False,
                 "structured_output": {"findings": [], "test_changes_approved": False}}

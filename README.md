@@ -10,6 +10,8 @@ On the Spark, use the unprivileged `rosie` account. Install Rosie with
 `python3 -m pip install .` in a virtual environment, or use
 `python3 -m rosie` from this checkout. Python 3.11+, Git, GitHub CLI,
 Bubblewrap, and standalone Codex and Claude Code executables are required.
+Keep the native Codex binary beside the helper executables shipped with it
+(`codex-code-mode-host` and `codex-exec-server` in current packages).
 Use one signed-in subscription profile per vendor. Store only the CLI's
 own files in its profile. Configure GitHub credentials for the
 supervisor using the pilot repository's bot. The model processes get

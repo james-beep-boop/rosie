@@ -9,6 +9,8 @@ import tempfile
 import threading
 from pathlib import Path
 
+CODEX_HELPERS = ("codex-code-mode-host", "codex-exec-server")
+
 REVIEW_SCHEMA = {
     "type": "object", "required": ["findings", "test_changes_approved"],
     "additionalProperties": False,
@@ -76,8 +78,16 @@ class Vendors:
                      "/etc/hosts", "/etc/resolv.conf", "/etc/ssl/certs"):
             if Path(path).exists():
                 argv.extend(("--ro-bind", path, path))
+        is_codex = variable == "CODEX_HOME"
+        executable = "/model-bin/codex" if is_codex else "/model-cli"
+        argv.extend(("--ro-bind", str(binary), executable))
+        if is_codex:
+            # Codex resolves these executables next to its own executable path.
+            for name in CODEX_HELPERS:
+                helper = binary.with_name(name)
+                if helper.is_file():
+                    argv.extend(("--ro-bind", str(helper), f"/model-bin/{name}"))
         argv.extend((
-            "--ro-bind", str(binary), "/model-cli",
             "--bind", str(scratch), "/tmp",
             "--bind", str(profile), "/profile",
             "--bind", str(worktree), "/workspace",
@@ -85,7 +95,7 @@ class Vendors:
             "--setenv", variable, "/profile", "--setenv", "HOME", "/tmp",
             "--setenv", "PATH", "/usr/local/bin:/usr/bin:/bin",
             "--setenv", "LANG", "C.UTF-8", "--chdir", "/workspace",
-            "--", "/model-cli", *args,
+            "--", executable, *args,
         ))
         return argv
 

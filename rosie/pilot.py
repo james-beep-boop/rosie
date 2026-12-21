@@ -277,7 +277,11 @@ class Pilot:
             return head
 
         message = state.get("coder_message", "")
-        if not state.get("turn_completed"):
+        # Older versions could mark an empty turn complete before getting
+        # stuck. Keep any changes from interrupted successful runs.
+        legacy_empty = (state.get("turn_completed") and "coder_message" not in state
+                        and not git(coder, "status", "--porcelain", "--untracked-files=normal"))
+        if not state.get("turn_completed") or legacy_empty:
             prompt = (
                 "Implement the approved issue within its Allowed paths. Leave Git and remote "
                 "writes to Rosie. Use existing tests and add the requested regression coverage.\n\n"
