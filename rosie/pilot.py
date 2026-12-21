@@ -276,6 +276,7 @@ class Pilot:
             self._save(number, candidate=head, coder_recovery_from=None)
             return head
 
+        message = state.get("coder_message", "")
         if not state.get("turn_completed"):
             prompt = (
                 "Implement the approved issue within its Allowed paths. Leave Git and remote "
@@ -284,13 +285,15 @@ class Pilot:
             )
             if state.get("feedback"):
                 prompt += "\n\nAddress these review findings:\n" + json.dumps(state["feedback"])
-            self.vendors.code(coder, prompt, state.get("session"),
-                              lambda sid: self._save(number, session=sid))
-            self._save(number, turn_completed=True)
+            message = self.vendors.code(coder, prompt, state.get("session"),
+                                       lambda sid: self._save(number, session=sid))
+            self._save(number, turn_completed=True, coder_message=message)
         git(coder, "add", "-A")
         guard_scope(coder, state["base"], paths)
         if not git(coder, "diff", "--cached", "--name-only"):
-            raise PublicationBlocked("Codex produced no new tracked changes")
+            self._save(number, turn_completed=False)
+            detail = f"\nCodex reported:\n{message}" if message else ""
+            raise PublicationBlocked(f"Codex produced no new tracked changes.{detail}")
         git(coder, "commit", "-m", f"Rosie candidate for #{number}",
             "-m", f"Rosie-task: {self.cfg.repo}#{number}")
         sha = git(coder, "rev-parse", "HEAD").strip()

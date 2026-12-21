@@ -173,7 +173,7 @@ class Vendors:
             return events
 
     def code(self, worktree, prompt, session, save_session):
-        """Start or resume a Codex turn and require a completed result."""
+        """Start or resume a Codex turn and return its final message."""
         args = [
             "-a", "never", "-c", 'forced_login_method="chatgpt"',
             "-c", "sandbox_workspace_write.network_access=false",
@@ -182,17 +182,25 @@ class Vendors:
         if session:
             args.extend(("resume", session))
 
+        message = ""
+
         def capture(event):
+            nonlocal message
             if event.get("type") == "thread.started":
                 sid = event.get("thread_id")
                 if not isinstance(sid, str) or not re.fullmatch(r"[0-9a-fA-F-]{36}", sid):
                     raise RuntimeError("Codex returned an invalid thread ID")
                 save_session(sid)
+            if event.get("type") == "item.completed":
+                item = event.get("item", {})
+                if item.get("type") == "agent_message" and isinstance(item.get("text"), str):
+                    message = item["text"].strip()[-4000:]
 
         events = self._events(self.codex, self.codex_home, "CODEX_HOME",
                               worktree, [*args, "-"], prompt, capture)
         if not events or events[-1].get("type") != "turn.completed":
             raise RuntimeError("Codex did not complete the coding turn")
+        return message
 
     def review(self, worktree, prompt):
         """Run Claude with read-only tools and require a schema-validated result."""

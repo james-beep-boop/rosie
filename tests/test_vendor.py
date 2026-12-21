@@ -33,8 +33,11 @@ class VendorTests(unittest.TestCase):
                 self.assertEqual(args[-3:], ["resume", session, "-"])
                 self.assertEqual(prompt, "Task")
                 on_event({"type": "thread.started", "thread_id": session})
+                on_event({"type": "item.completed",
+                          "item": {"type": "agent_message", "text": "Could not edit the file."}})
                 return [{"type": "turn.completed"}]
 
             with patch.object(runner, "_events", side_effect=fake_events):
-                runner.code(root, "Task", session, saved.append)
+                message = runner.code(root, "Task", session, saved.append)
             self.assertEqual(saved, [session])
+            self.assertEqual(message, "Could not edit the file.")

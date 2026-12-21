@@ -187,6 +187,25 @@ class PilotTests(unittest.TestCase):
         self.run_pilot()
         self.assertEqual(len(self.models.sessions), 1)
 
+    def test_empty_turn_reports_coder_message_and_allows_an_explicit_retry(self):
+        original = self.models.code
+
+        def empty_turn(path, prompt, session, save_session):
+            self.models.sessions.append(session)
+            save_session("session-1")
+            return "Could not edit the file."
+
+        self.models.code = empty_turn
+        with self.assertRaisesRegex(PublicationBlocked, "Could not edit the file"):
+            self.run_pilot()
+        self.assertEqual(self.remote.pushes, 0)
+        self.assertEqual(self.models.sessions, [None])
+
+        self.models.code = original
+        self.run_pilot()
+        self.assertEqual(self.models.sessions, [None, "session-1"])
+        self.assertEqual(self.remote.pushes, 1)
+
     def test_declines_blocked_issue_before_coding(self):
         self.remote.blocked = [959]
         with self.assertRaisesRegex(PublicationBlocked, "blocked by 959"):
