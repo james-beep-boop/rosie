@@ -28,8 +28,11 @@ def preflight(config, remote, vendors, check_runner, report=print):
             for check in config.checks:
                 result = check_runner(checkout, sha, check)
                 if not result.result.passed:
+                    log = config.state / f"preflight-{check.name}.log"
+                    log.write_text(result.output, encoding="utf-8")
                     raise PublicationBlocked(
-                        f"Preflight check {check.name} failed: {result.reason}\n{result.output[-4000:]}"
+                        f"Preflight check {check.name} failed: {result.reason}\n"
+                        f"Check log: {log}\n{result.output[-4000:]}"
                     )
                 report(f"Isolated local check passed: {check.name}")
         finally:

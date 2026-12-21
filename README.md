@@ -35,7 +35,12 @@ claude_home = "~/.config/rosie/claude"
 
 [[checks]]
 name = "unit"
-argv = ["npm", "--prefix", "app", "run", "test:unit", "--", "--configLoader", "runner", "--no-cache"]
+argv = ["/bin/sh", "-ec", '''
+export TMPDIR="$HOME/tmp" ARTIFACT_CACHE_DIR="$HOME/artifacts"
+mkdir -p "$HOME/.fonts" "$TMPDIR" "$ARTIFACT_CACHE_DIR"
+ln -s "$PWD/app/src/decks/vendor/fonts/carlito" "$HOME/.fonts/carlito"
+exec npm --prefix app run test:unit -- --configLoader runner --no-cache
+''']
 timeout = 600
 
 [[dependencies]]
@@ -48,6 +53,8 @@ dependencies separately in the Lesson3 clone using the project's
 documented setup. Rosie mounts the dependency tree read-only into its
 check worktree. The Vitest runner loads the config without creating
 `node_modules/.vite-temp`, and `--no-cache` disables the Vitest cache.
+The unit command exposes Lesson3's vendored Carlito fonts and uses the
+sandbox's disk-backed scratch directory for upload and cache tests.
 Docker-based integration checks run through Lesson3's GitHub gate. The
 check sandbox has no Docker socket or network.
 

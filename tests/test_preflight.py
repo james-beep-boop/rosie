@@ -56,5 +56,7 @@ class PreflightTests(unittest.TestCase):
         )
         with self.assertRaisesRegex(PublicationBlocked, "missing test dependency"):
             self.run_preflight()
+        self.assertEqual((self.config.state / "preflight-unit.log").read_text(),
+                         "missing test dependency")
         self.assertFalse(self.check.call_args.args[0].exists())
         self.assertEqual(git(self.config.checkout, "worktree", "list").count("\n"), 1)
