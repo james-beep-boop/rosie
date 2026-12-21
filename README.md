@@ -35,7 +35,7 @@ claude_home = "~/.config/rosie/claude"
 
 [[checks]]
 name = "unit"
-argv = ["npm", "--prefix", "app", "run", "test:unit"]
+argv = ["npm", "--prefix", "app", "run", "test:unit", "--", "--configLoader", "runner", "--no-cache"]
 timeout = 600
 
 [[dependencies]]
@@ -46,8 +46,10 @@ target = "app/node_modules"
 For this configuration, provision native Node 24 and install the
 dependencies separately in the Lesson3 clone using the project's
 documented setup. Rosie mounts the dependency tree read-only into its
-check worktree. Docker-based integration checks run through Lesson3's
-GitHub gate. The check sandbox has no Docker socket or network.
+check worktree. The Vitest runner loads the config without creating
+`node_modules/.vite-temp`, and `--no-cache` disables the Vitest cache.
+Docker-based integration checks run through Lesson3's GitHub gate. The
+check sandbox has no Docker socket or network.
 
 Before approving the pilot issue, run `rosie preflight` (or
 `python3 -m rosie preflight` from this checkout). It checks the current
@@ -56,11 +58,11 @@ logins inside their sandboxes, and the configured local checks in a
 disposable worktree. It sends no model prompts and changes no GitHub
 issues, branches, or PRs. Check both accounts' remaining usage separately.
 
-Once Lesson3 #1056 has the `rosie` label and then an owner-applied
-`approved` label, run:
+Once the selected Lesson3 issue has the `rosie` label and then an
+owner-applied `approved` label, set `issue_number` to its number and run:
 
 ```sh
-rosie run 1056
+rosie run "$issue_number"
 ```
 
 Repeat the command once CI finishes. It reuses its candidate and PR.
