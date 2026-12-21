@@ -62,9 +62,11 @@ def _sandbox_command(worktree: Path, scratch: Path, check: LocalCheck,
         if Path(path).exists():
             command.extend(("--ro-bind", path, path))
     command.extend((
-        "--bind", str(scratch), "/scratch",
+        "--bind", str(scratch / "home"), "/scratch",
         "--bind", str(worktree), "/work",
         "--ro-bind", str(scratch / ".git-mask"), "/work/.git",
+        "--ro-bind", str(scratch / "hosts"), "/etc/hosts",
+        "--ro-bind", str(scratch / "nsswitch.conf"), "/etc/nsswitch.conf",
     ))
     for source, target in dependencies:
         command.extend(("--ro-bind", str(source), f"/work/{target}"))
@@ -86,7 +88,12 @@ def run_local_check(worktree: Path, candidate_sha: str, check: LocalCheck, *,
     reason = None
     with tempfile.TemporaryDirectory(prefix="rosie-check-") as directory:
         scratch = Path(directory)
+        (scratch / "home").mkdir()
         (scratch / ".git-mask").touch()
+        # Vite binds a local server even for unit tests. Resolve loopback names
+        # from these files without exposing the host's DNS configuration.
+        (scratch / "hosts").write_text("127.0.0.1 localhost\n::1 localhost\n", encoding="ascii")
+        (scratch / "nsswitch.conf").write_text("hosts: files\n", encoding="ascii")
         with tempfile.TemporaryFile() as output:
             try:
                 with subprocess.Popen(

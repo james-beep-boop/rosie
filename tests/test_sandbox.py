@@ -47,6 +47,25 @@ class IsolatedCheckTests(unittest.TestCase):
         self.assertEqual(argv[-3:], ["--", "ls", "-a"])
         self.assertIn("/work/.git", argv)
 
+    def test_localhost_uses_only_read_only_loopback_records(self):
+        check = LocalCheck("verify", ("test-command",), 5)
+
+        def inspect(worktree, scratch, check, dependencies):
+            argv = _sandbox_command(worktree, scratch, check, dependencies)
+            readonly = {argv[i + 2]: Path(argv[i + 1])
+                        for i, arg in enumerate(argv) if arg == "--ro-bind"}
+            self.assertEqual(readonly["/etc/hosts"].read_text(),
+                             "127.0.0.1 localhost\n::1 localhost\n")
+            self.assertEqual(readonly["/etc/nsswitch.conf"].read_text(), "hosts: files\n")
+            self.assertNotIn("/etc/resolv.conf", argv)
+            scratch_mount = argv.index("/scratch")
+            self.assertEqual(Path(argv[scratch_mount - 1]), scratch / "home")
+            self.assertNotIn("--share-net", argv)
+            return [sys.executable, "-c", "pass"]
+
+        with patch("rosie.sandbox._sandbox_command", side_effect=inspect):
+            self.assertTrue(run_local_check(self.worktree, self.sha, check).result.passed)
+
     def test_clean_check_produces_commit_specific_evidence(self):
         run = self.run_fake_check("print('pass')")
         self.assertTrue(run.result.passed)
