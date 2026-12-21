@@ -1,2 +1,93 @@
-# rosie
-Jetson family helper
+# Rosie
+
+Rosie runs one approved GitHub issue through Codex coding, local checks,
+Claude review, and a draft PR. The pilot is invoked manually. See
+[the design](docs/DESIGN.md) for the later daemon and scheduler.
+
+## Lesson3 pilot
+
+On the Spark, use the unprivileged `rosie` account. Install Rosie with
+`python3 -m pip install .` in a virtual environment, or use
+`python3 -m rosie` from this checkout. Python 3.11+, Git, GitHub CLI,
+Bubblewrap, and standalone Codex and Claude Code executables are required.
+Keep the native Codex binary beside the helper executables shipped with it
+(`codex-code-mode-host` and `codex-exec-server` in current packages).
+Use one signed-in subscription profile per vendor. Store only the CLI's
+own files in its profile. Configure GitHub credentials for the
+supervisor using the pilot repository's bot. The model processes get
+separate mounts and do not inherit the supervisor environment.
+
+Save a pilot configuration at `~/.config/rosie/pilot.toml`. Set the
+paths to the actual installations and a separate Lesson3 clone. The
+Lesson3 workflow's aggregate required check is `gate`.
+
+```toml
+repo = "james-beep-boop/Lesson3"
+base = "main"
+approver = "james-beep-boop"
+checkout = "~/src/Lesson3"
+ci = ["gate"]
+test_paths = ["app/tests/"]
+
+[vendor]
+codex = "/usr/local/bin/codex"
+claude = "/usr/local/bin/claude"
+codex_home = "~/.config/rosie/codex"
+claude_home = "~/.config/rosie/claude"
+
+[[checks]]
+name = "unit"
+argv = ["/bin/sh", "-ec", '''
+export TMPDIR="$HOME/tmp" ARTIFACT_CACHE_DIR="$HOME/artifacts"
+mkdir -p "$HOME/.fonts" "$TMPDIR" "$ARTIFACT_CACHE_DIR"
+ln -s "$PWD/app/src/decks/vendor/fonts/carlito" "$HOME/.fonts/carlito"
+exec npm --prefix app run test:unit -- --configLoader runner --no-cache
+''']
+timeout = 600
+
+[[dependencies]]
+source = "~/src/Lesson3/app/node_modules"
+target = "app/node_modules"
+```
+
+For this configuration, provision native Node 24 and install the
+dependencies separately in the Lesson3 clone using the project's
+documented setup. Rosie mounts the dependency tree read-only into its
+check worktree. The Vitest runner loads the config without creating
+`node_modules/.vite-temp`, and `--no-cache` disables the Vitest cache.
+The unit command exposes Lesson3's vendored Carlito fonts and uses the
+sandbox's disk-backed scratch directory for upload and cache tests.
+Docker-based integration checks run through Lesson3's GitHub gate. The
+check sandbox has no Docker socket or network.
+
+Before approving the pilot issue, run `rosie preflight` (or
+`python3 -m rosie preflight` from this checkout). It checks the current
+base CI, Git identity and push access using a dry run, both subscription
+logins inside their sandboxes, and the configured local checks in a
+disposable worktree. It sends no model prompts and changes no GitHub
+issues, branches, or PRs. Check both accounts' remaining usage separately.
+
+Once the selected Lesson3 issue has the `rosie` label and then an
+owner-applied `approved` label, set `issue_number` to its number and run:
+
+```sh
+rosie run "$issue_number"
+```
+
+Repeat the command once CI finishes. It reuses its candidate and PR.
+A pending check or blocking finding leaves the PR in draft and prints
+the reason. Successful readiness prints the PR link for human review.
+State, findings, and bounded check output are under
+`~/.local/state/rosie` by default. If main advances while the PR is a
+draft, Rosie waits for green base CI, integrates main into the candidate,
+and reruns local checks and Claude review. The updated head needs fresh
+CI. A merge conflict, a rewritten main, or an independent push to the PR
+branch stops the run for inspection.
+
+The pilot uses a fixed Codex/Claude pair. Verify the pair's headroom
+before starting a live run. Claude reviews the candidate and the isolated
+check results using read-only tools. The pilot prints status to the
+terminal. Automated quota selection, reviewer-initiated test execution,
+and Telegram delivery are follow-up work.
+
+Run the local tests with `python3 -m unittest discover -s tests -v`.
