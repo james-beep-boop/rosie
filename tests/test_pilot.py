@@ -1,3 +1,4 @@
+import json
 import sqlite3
 import tempfile
 import unittest
@@ -8,6 +9,7 @@ from rosie.pilot import Pilot, git
 from rosie.publication import PublicationBlocked
 from rosie.readiness import CheckResult
 from rosie.sandbox import LocalCheck, LocalCheckRun
+from rosie.vendor import parse_review
 from test_publication import FakeGitHub
 
 
@@ -40,17 +42,43 @@ class Models:
         self.sessions = []
         self.reviews = 0
         self.findings = []
+        self.followup_findings = []
+        self.resolutions = [{"id": "R1", "status": "resolved", "evidence": "The regression assertion passes."}]
+        self.code_prompts = []
+        self.review_prompts = []
         self.target = "app/poll.txt"
 
     def code(self, path, prompt, session, save_session):
         self.sessions.append(session)
+        self.code_prompts.append(prompt)
         save_session("session-1")
         (path / self.target).write_text(f"turn {len(self.sessions)}\n")
+        if "Findings on " in prompt:
+            pending = json.loads(prompt.rsplit("Findings on ", 1)[1].split("\n", 1)[1])
+            return json.dumps({"replies": [
+                {"id": finding["id"], "status": "fixed", "evidence": "Added the polling assertion."}
+                for finding in pending
+            ]})
+        return "Adjusted polling. The UI is covered by a unit check."
 
     def review(self, path, prompt):
         self.reviews += 1
-        return {"findings": self.findings if self.reviews == 1 else [],
-                "test_changes_approved": True}
+        self.review_prompts.append(prompt)
+        followup = "Previous findings:" in prompt
+        findings = self.followup_findings if followup else self.findings if self.reviews == 1 else []
+        return parse_review({
+            "subtype": "success", "is_error": False, "structured_output": {
+                "findings": findings, "resolutions": self.resolutions if followup else [],
+                "test_changes_approved": True,
+            },
+        })
+
+
+POLL_FINDING = {
+    "severity": "P1", "path": "app/poll.txt", "scenario": "Two panels are visible",
+    "expected": "One request per tick", "observed": "Two timers each issue a request",
+    "evidence_kind": "inferred", "command": "test shared polling",
+}
 
 
 class PilotTests(unittest.TestCase):
@@ -130,12 +158,30 @@ class PilotTests(unittest.TestCase):
         self.run_pilot()
         base = self.advance_main()
         self.models.reviews = 0
-        self.models.findings = [{"severity": "P1", "path": "app/poll.txt", "scenario": "Regression"}]
+        self.models.findings = [POLL_FINDING]
         self.run_pilot()
         self.assertEqual(self.models.sessions, [None, "session-1"])
         head = self.remote.branch_head
         self.assertEqual(git(self.checkout, "show", f"{head}:upstream.txt"), "another change on main\n")
         git(self.checkout, "merge-base", "--is-ancestor", base, head)
+        self.assertEqual(self.remote.creates, 1)
+
+    def test_main_advancing_after_review_preserves_the_finding(self):
+        self.models.findings = [POLL_FINDING]
+        review = self.models.review
+
+        def advance_after_first_review(path, prompt):
+            report = review(path, prompt)
+            if self.models.reviews == 1:
+                self.advance_main()
+            return report
+
+        self.models.review = advance_after_first_review
+        self.run_pilot()
+        self.assertEqual(self.models.sessions, [None])
+        self.assertEqual(self.models.reviews, 2)
+        self.assertIn('"id": "R1"', self.models.review_prompts[1])
+        self.assertIn("Two timers each issue a request", self.models.review_prompts[1])
         self.assertEqual(self.remote.creates, 1)
 
     def test_base_recovery_reconciles_an_interrupted_push(self):
@@ -170,13 +216,103 @@ class PilotTests(unittest.TestCase):
         with sqlite3.connect(self.config.state / "pilot.sqlite3") as db:
             self.assertIn(sha, db.execute("SELECT data FROM pilot").fetchone()[0])
 
-    def test_repair_resumes_same_session_and_publishes_same_pr(self):
-        self.models.findings = [{"severity": "P1", "path": "app/poll.txt", "scenario": "A repeat"}]
+    def test_repair_passes_evidence_both_ways_and_marks_same_pr_ready(self):
+        self.models.findings = [POLL_FINDING]
         _, blockers = self.run_pilot()
         self.assertEqual(blockers, ("Required CI check needs a pass: unit",))
         self.assertEqual(self.models.sessions, [None, "session-1"])
         self.assertEqual((self.remote.pushes, self.remote.creates, self.models.reviews), (2, 1, 2))
         self.assertFalse(self.remote.ready)
+        self.assertIn("Adjusted polling", self.models.review_prompts[0])
+        self.assertIn("Two timers each issue a request", self.models.code_prompts[1])
+        self.assertIn('"id": "R1"', self.models.code_prompts[1])
+        handoff = self.models.review_prompts[1]
+        original, repaired = self.checked
+        self.assertIn(original, handoff)
+        self.assertIn(repaired, handoff)
+        self.assertIn("Two timers each issue a request", handoff)
+        self.assertIn("Added the polling assertion.", handoff)
+        self.assertIn("Repair diff:", handoff)
+        self.assertIn("-turn 1\n+turn 2", handoff)
+        self.assertIn("test output", handoff)
+        self.remote.green.add(repaired)
+        self.assertEqual(self.run_pilot(), (23, ()))
+        self.assertEqual(self.remote.ready, [(repaired, 23)])
+        self.assertEqual(self.models.reviews, 2)
+        with sqlite3.connect(self.config.state / "pilot.sqlite3") as db:
+            row = db.execute("SELECT data FROM pilot").fetchone()
+        ledger = json.loads(row[0])["ledger"]
+        self.assertEqual(ledger[1]["repair_of"], original)
+        self.assertEqual(ledger[1]["sha"], repaired)
+        self.assertEqual(ledger[1]["coder_replies"][0]["id"], "R1")
+        self.assertEqual(ledger[1]["resolutions"], self.models.resolutions)
+
+    def test_unverified_repair_stays_a_draft_even_with_green_ci(self):
+        self.models.findings = [POLL_FINDING]
+        self.models.resolutions = [
+            {"id": "R1", "status": "unverified", "evidence": "No check covers both panels."}
+        ]
+        self.run_pilot()
+        self.remote.green.add(self.remote.branch_head)
+        self.assertEqual(self.run_pilot(), (23, (
+            "Unresolved review finding: R1 P1 app/poll.txt: Two panels are visible "
+            "(No check covers both panels.)",
+        )))
+        self.assertTrue(self.remote.pr.draft)
+        self.assertEqual(self.remote.ready, [])
+        self.assertEqual((len(self.models.sessions), self.models.reviews), (2, 2))
+
+    def test_omitted_resolution_does_not_close_the_original_finding(self):
+        self.models.findings = [POLL_FINDING]
+        self.models.resolutions = []
+        self.run_pilot()
+        self.remote.green.add(self.remote.branch_head)
+        _, blockers = self.run_pilot()
+        self.assertIn("Claude omitted verification", blockers[0])
+        self.assertEqual(self.remote.ready, [])
+
+    def test_repeated_failure_keeps_original_id_and_blocks_readiness(self):
+        self.models.findings = [POLL_FINDING]
+        self.models.followup_findings = [POLL_FINDING]
+        self.run_pilot()
+        self.remote.green.add(self.remote.branch_head)
+        _, blockers = self.run_pilot()
+        self.assertEqual(len(blockers), 1)
+        self.assertIn("R1 P1 app/poll.txt", blockers[0])
+        self.assertIn("same failure again", blockers[0])
+        self.assertEqual(self.remote.ready, [])
+
+    def test_invalid_coder_reply_does_not_publish_unreviewed_edits(self):
+        self.models.findings = [POLL_FINDING]
+        code = self.models.code
+
+        def invalid_reply(path, prompt, session, save_session):
+            message = code(path, prompt, session, save_session)
+            return '{"replies":[]}' if session else message
+
+        self.models.code = invalid_reply
+        with self.assertRaisesRegex(PublicationBlocked, "Codex omitted a reply for R1"):
+            self.run_pilot()
+        self.assertEqual((self.remote.pushes, self.models.reviews), (1, 1))
+        self.assertTrue(self.remote.pr.draft)
+
+    def test_coder_can_dispute_a_finding_without_manufacturing_a_patch(self):
+        self.models.findings = [POLL_FINDING]
+        code = self.models.code
+
+        def dispute(path, prompt, session, save_session):
+            if not session:
+                return code(path, prompt, session, save_session)
+            return json.dumps({"replies": [
+                {"id": "R1", "status": "disputed", "evidence": "Both panels share the timer."}
+            ]})
+
+        self.models.code = dispute
+        self.run_pilot()
+        self.assertEqual(self.remote.pushes, 1)
+        self.assertIn("Both panels share the timer.", self.models.review_prompts[1])
+        self.remote.green.add(self.remote.branch_head)
+        self.assertEqual(self.run_pilot(), (23, ()))
 
     def test_failed_check_keeps_candidate_local(self):
         self.passed = False

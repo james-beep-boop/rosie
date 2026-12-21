@@ -12,17 +12,29 @@ from pathlib import Path
 CODEX_HELPERS = ("codex-code-mode-host", "codex-exec-server")
 
 REVIEW_SCHEMA = {
-    "type": "object", "required": ["findings", "test_changes_approved"],
+    "type": "object", "required": ["findings", "resolutions", "test_changes_approved"],
     "additionalProperties": False,
     "properties": {
         "test_changes_approved": {"type": "boolean"},
         "findings": {"type": "array", "items": {
-            "type": "object", "required": ["severity", "path", "scenario"],
+            "type": "object",
+            "required": ["severity", "path", "scenario", "expected", "observed", "evidence_kind"],
             "additionalProperties": False, "properties": {
                 "severity": {"enum": ["P0", "P1"]},
                 "path": {"type": "string", "minLength": 1},
                 "scenario": {"type": "string", "minLength": 1},
+                "expected": {"type": "string", "minLength": 1},
+                "observed": {"type": "string", "minLength": 1},
+                "evidence_kind": {"enum": ["observed", "inferred"]},
                 "command": {"type": "string"},
+            },
+        }},
+        "resolutions": {"type": "array", "items": {
+            "type": "object", "required": ["id", "status", "evidence"],
+            "additionalProperties": False, "properties": {
+                "id": {"type": "string", "minLength": 1},
+                "status": {"enum": ["resolved", "open", "unverified"]},
+                "evidence": {"type": "string", "minLength": 1},
             },
         }},
     },
@@ -36,16 +48,21 @@ def parse_review(result: dict) -> dict:
         raise RuntimeError("Claude did not complete the review successfully")
     if not isinstance(review, dict) or set(review) != set(REVIEW_SCHEMA["required"]):
         raise RuntimeError("Claude review did not match the required schema")
-    if not isinstance(review["test_changes_approved"], bool) or not isinstance(review["findings"], list):
+    if not isinstance(review["test_changes_approved"], bool):
         raise RuntimeError("Claude review did not match the required schema")
-    fields = REVIEW_SCHEMA["properties"]["findings"]["items"]
-    for finding in review["findings"]:
-        if (not isinstance(finding, dict)
-                or not set(fields["required"]) <= finding.keys() <= set(fields["properties"])
-                or finding["severity"] not in ("P0", "P1")
-                or any(not isinstance(v, str) for v in finding.values())
-                or not all(finding[k].strip() for k in ("path", "scenario"))):
-            raise RuntimeError("Claude review contains a malformed finding")
+    for name in ("findings", "resolutions"):
+        if not isinstance(review[name], list):
+            raise RuntimeError(f"Claude review {name} must be an array")
+        fields = REVIEW_SCHEMA["properties"][name]["items"]
+        required, properties = set(fields["required"]), fields["properties"]
+        for record in review[name]:
+            if (not isinstance(record, dict)
+                    or not required <= record.keys() <= properties.keys()
+                    or any(not isinstance(value, str)
+                           or (key in required and not value.strip())
+                           or ("enum" in properties[key] and value not in properties[key]["enum"])
+                           for key, value in record.items())):
+                raise RuntimeError(f"Claude review contains malformed {name}")
     return review
 
 
@@ -204,7 +221,7 @@ class Vendors:
             if event.get("type") == "item.completed":
                 item = event.get("item", {})
                 if item.get("type") == "agent_message" and isinstance(item.get("text"), str):
-                    message = item["text"].strip()[-4000:]
+                    message = item["text"].strip()
 
         events = self._events(self.codex, self.codex_home, "CODEX_HOME",
                               worktree, [*args, "-"], prompt, capture)
