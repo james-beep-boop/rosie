@@ -3,6 +3,7 @@ import tempfile
 import unittest
 from dataclasses import replace
 from pathlib import Path
+from unittest.mock import patch
 
 from rosie.publication import (
     Candidate,
@@ -90,6 +91,41 @@ class PublicationTests(unittest.TestCase):
         self.assertEqual(self.publish(next_candidate).number, pr.number)
         self.assertEqual(self.remote.branch_head, next_candidate.sha)
         self.assertEqual(self.remote.creates, 1)
+
+    def test_pr_head_can_lag_a_successful_branch_update(self):
+        previous = self.publish()
+        candidate = replace(self.candidate, sha="b" * 40, previous_sha=self.candidate.sha)
+        updated = replace(previous, head_sha=candidate.sha)
+        with patch.object(self.remote, "pull_request", side_effect=[previous, previous, updated]), \
+                patch("rosie.publication.sleep") as sleep:
+            self.assertEqual(self.publish(candidate), updated)
+        sleep.assert_called_once_with(0.25)
+        self.assertEqual((self.remote.pushes, self.remote.creates), (2, 1))
+
+    def test_pr_lag_timeout_can_resume_without_another_push(self):
+        previous = self.publish()
+        candidate = replace(self.candidate, sha="b" * 40, previous_sha=self.candidate.sha)
+        with patch.object(self.remote, "pull_request", return_value=previous), \
+                patch("rosie.publication.sleep") as sleep:
+            with self.assertRaisesRegex(PublicationBlocked, "has not updated the PR head yet"):
+                self.publish(candidate)
+        self.assertEqual(sleep.call_count, 5)
+        self.assertEqual(self.publish(candidate).head_sha, candidate.sha)
+        self.assertEqual((self.remote.pushes, self.remote.creates), (2, 1))
+
+    def test_stops_when_branch_moves_while_pr_view_is_stale(self):
+        previous = self.publish()
+        candidate = replace(self.candidate, sha="b" * 40, previous_sha=self.candidate.sha)
+
+        def another_push(delay):
+            self.remote.branch_head = "c" * 40
+
+        with patch.object(self.remote, "pull_request", return_value=previous), \
+                patch("rosie.publication.sleep", side_effect=another_push):
+            with self.assertRaisesRegex(PublicationBlocked, "Task branch moved"):
+                self.publish(candidate)
+        self.assertEqual(self.remote.branch_head, "c" * 40)
+        self.assertEqual((self.remote.pushes, self.remote.creates), (2, 1))
 
     def test_preserves_unexpected_remote_commits(self):
         self.publish()
