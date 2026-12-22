@@ -30,10 +30,12 @@ class VendorTests(unittest.TestCase):
 
     def test_malformed_review_is_distinct_from_no_findings(self):
         good = {"type": "result", "subtype": "success", "is_error": False,
-                "structured_output": {"findings": [], "test_changes_approved": False}}
+                "structured_output": {"findings": [], "resolutions": [],
+                                      "test_changes_approved": False}}
         self.assertEqual(parse_review(good)["findings"], [])
         for bad in (good | {"is_error": True}, good | {"structured_output": {}},
                     good | {"structured_output": {"findings": [{"severity": "P2"}],
+                                                  "resolutions": [],
                                                   "test_changes_approved": True}}):
             with self.subTest(bad=bad), self.assertRaises(RuntimeError):
                 parse_review(bad)

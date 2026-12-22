@@ -77,6 +77,9 @@ rosie run "$issue_number"
 Repeat the command once CI finishes. It reuses its candidate and PR.
 A pending check or blocking finding leaves the PR in draft and prints
 the reason. Successful readiness prints the PR link for human review.
+On a repair, Rosie gives Codex the numbered findings and sends its
+replies, the repair diff, and fresh check results back to Claude.
+Only explicit, evidence-backed resolutions close previous findings.
 State, findings, and bounded check output are under
 `~/.local/state/rosie` by default. If main advances while the PR is a
 draft, Rosie waits for green base CI, integrates main into the candidate,
