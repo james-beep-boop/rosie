@@ -90,6 +90,22 @@ def green_base(config, remote, sha):
             f"https://github.com/{config.repo}.git", sha)
 
 
+def repair_diff(worktree, prior, base, candidate):
+    """Compare the two candidates on the same base without including upstream changes."""
+    try:
+        prior_tree = git(worktree, "merge-tree", "--write-tree", prior, base).strip()
+    except subprocess.CalledProcessError as exc:
+        if exc.returncode != 1:
+            raise
+        # A repair may itself have resolved the conflict with main. Use two base-relative
+        # patches in that case: the current one is already in the review prompt.
+        old_base = git(worktree, "merge-base", prior, base).strip()
+        old_diff = git(worktree, "diff", "--no-ext-diff", old_base, prior, "--")
+        return ("The previous candidate conflicts with the current base. Compare its task patch "
+                "below with the current task patch above.\n\nPrevious task patch:\n" + old_diff)
+    return git(worktree, "diff", "--no-ext-diff", prior_tree, candidate, "--")
+
+
 class Pilot:
     """Persist the approved specification and re-enter interrupted phases."""
 
@@ -244,7 +260,7 @@ class Pilot:
                 pending = list(related.values())
                 replies = state.get("repair_replies", [])
                 if pending:
-                    repair_diff = git(reviewed, "diff", "--no-ext-diff", prior, sha, "--")
+                    repair = repair_diff(reviewed, prior, base, sha)
                     prompt += (
                         "\n\nVerify each previous finding by its ID on the current candidate. "
                         "Use resolved only when you can cite the code path or named recorded "
@@ -253,7 +269,7 @@ class Pilot:
                         "problem persists, and unverified if evidence is insufficient. "
                         "List only genuinely new problems under findings.\n"
                         f"Previous candidate: {prior}\nPrevious findings: {json.dumps(pending)}\n"
-                        f"Codex replies: {json.dumps(replies)}\nRepair diff:\n{repair_diff}"
+                        f"Codex replies: {json.dumps(replies)}\nRepair diff:\n{repair}"
                     )
                 else:
                     prompt += (

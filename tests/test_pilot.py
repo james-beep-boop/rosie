@@ -296,6 +296,52 @@ class PilotTests(unittest.TestCase):
         self.assertIn("Two timers each issue a request", self.models.review_prompts[1])
         self.assertEqual(self.remote.creates, 1)
 
+    def test_base_refresh_excludes_unrelated_main_changes_from_repair_review(self):
+        self.models.findings = [POLL_FINDING]
+        self.models.resolutions = [
+            {"id": "R1", "status": "unverified", "evidence": "No check covers both panels."}
+        ]
+        self.run_pilot()
+        self.advance_main("app/unrelated-main-change.txt")
+        self.run_pilot()
+
+        head = self.remote.branch_head
+        self.remote.green.add(head)
+        self.assertEqual(self.run_pilot(), (23, (
+            "Unresolved review finding: R1 P1 app/poll.txt: Two panels are visible "
+            "(No check covers both panels.)",
+        )))
+        prompt = self.models.review_prompts[-1]
+        self.assertNotIn("unrelated-main-change.txt", prompt)
+        self.assertIn("-turn 1\n+turn 2", prompt.split("Repair diff:\n", 1)[1])
+        self.assertIn('"id": "R1"', prompt)
+        self.assertEqual(self.models.sessions, [None, "session-1"])
+        self.assertTrue(self.remote.pr.draft)
+        self.assertEqual(self.remote.ready, [])
+
+    def test_base_refresh_can_compare_task_patches_if_original_candidate_conflicts(self):
+        self.models.findings = [POLL_FINDING]
+        code = self.models.code
+
+        def add_repair_file(path, prompt, session, save_session):
+            message = code(path, prompt, session, save_session)
+            if session:
+                (path / "app/repair.txt").write_text("repair evidence\n")
+            return message
+
+        self.models.code = add_repair_file
+        self.run_pilot()
+        (self.checkout / "app/poll.txt").write_text("turn 2\n")
+        git(self.checkout, "add", "app/poll.txt")
+        self.advance_main()
+        self.run_pilot()
+
+        prompt = self.models.review_prompts[-1]
+        self.assertIn("The previous candidate conflicts with the current base", prompt)
+        self.assertIn("app/repair.txt", prompt)
+        self.assertIn("-before\n+turn 1", prompt.split("Previous task patch:\n", 1)[1])
+        self.assertNotIn("upstream.txt", prompt)
+
     def test_base_recovery_reconciles_an_interrupted_push(self):
         self.run_pilot()
         self.advance_main()
