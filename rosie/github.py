@@ -129,6 +129,26 @@ class GitHubRemote:
                                             pending=not completed)
         return tuple(results.values())
 
+    def workflow_runs(self, sha, branch, event):
+        """Find the latest Actions run per workflow for exactly this commit and ref."""
+        query = urlencode({"head_sha": sha, "branch": branch, "event": event, "per_page": 100})
+        pages = self._api(f"actions/runs?{query}", "--paginate", "--slurp")
+        runs = [run for page in pages for run in page["workflow_runs"]
+                if run["head_sha"] == sha and run["head_branch"] == branch and run["event"] == event]
+        return {run["workflow_id"]: run for run in sorted(runs, key=lambda run: run["id"])}
+
+    def workflow_jobs(self, run):
+        pages = self._api(f"actions/runs/{run['id']}/attempts/{run['run_attempt']}/jobs?per_page=100",
+                          "--paginate", "--slurp")
+        return [job for page in pages for job in page["jobs"] if job["status"] == "completed"]
+
+    def job_log(self, job_id):
+        try:
+            return self._run("gh", "api", "--hostname", "github.com",
+                             f"repos/{self.repo}/actions/jobs/{job_id}/logs")
+        except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as exc:
+            raise PublicationBlocked(f"Could not read GitHub Actions job log {job_id}") from exc
+
     def mark_ready(self, candidate: Candidate, number: int) -> None:
         """Verify the head immediately around the GitHub readiness transition."""
         pr = self.pull_request(candidate.branch)

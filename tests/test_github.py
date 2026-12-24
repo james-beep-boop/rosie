@@ -61,3 +61,18 @@ class GitHubRemoteTests(unittest.TestCase):
         self.assertIn(CheckResult("unit", sha, True), results)
         self.assertEqual(incomplete_ci(("gate", "external", "lint", "unit", "browser"), sha, results),
                          (("gate", "external", "browser"), ("lint",)))
+
+    @patch.object(GitHubRemote, "_api")
+    def test_ci_lookup_filters_run_head_branch_and_event_then_pins_attempt(self, api):
+        sha = self.candidate.sha
+        run = {"id": 12, "workflow_id": 7, "head_sha": sha, "head_branch": "rosie/7",
+               "event": "pull_request", "run_attempt": 2}
+        api.side_effect = [
+            [{"workflow_runs": [run, run | {"id": 9}, run | {"id": 13, "head_sha": "a" * 40},
+                                 run | {"id": 14, "head_branch": "other"},
+                                 run | {"id": 15, "event": "push"}]}],
+            [{"jobs": [{"id": 100, "status": "completed"}]}],
+        ]
+        self.assertEqual(self.remote.workflow_runs(sha, "rosie/7", "pull_request"), {7: run})
+        self.assertEqual(self.remote.workflow_jobs(run), [{"id": 100, "status": "completed"}])
+        api.assert_called_with("actions/runs/12/attempts/2/jobs?per_page=100", "--paginate", "--slurp")
