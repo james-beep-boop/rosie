@@ -12,8 +12,8 @@ class CIEvidenceTests(unittest.TestCase):
             "2026-12-22T04:38:01.000Z [3/3] [chromium] › tests/e2e/poll.spec.ts:6:1 › flakes (retry #1)\n"
             "\x1b[31m FAIL  tests/unit/poll.spec.ts > timer > issues one request\x1b[0m\n"
             " AssertionError: expected 2 to be 1\n"
-            " Expected: 1\n"
-            " Received: 2\n"
+            " \x1b[32mExpected: 1\x1b[0m\n"
+            " Received: \x1b]8;;https://hidden.invalid\x07\x1b[31m2\x1b[0m\x1b]8;;\x07\n"
         )
         self.assertEqual(parse_test_failures(log, include_flaky=True), {
             ("tests/e2e/poll.spec.ts", "flakes", "chromium"): [],

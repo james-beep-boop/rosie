@@ -170,7 +170,15 @@ class GitHubRemote:
         return [job for page in pages for job in page["jobs"] if job["status"] == "completed"]
 
     def job_log(self, job_id):
-        return self._read_api(f"actions/jobs/{job_id}/logs")
+        endpoint = f"actions/jobs/{job_id}/logs"
+        # stdout is captured and the CI parser strips terminal controls before using it.
+        try:
+            return self._read_api(endpoint, "--allow-escape-sequences")
+        except PublicationBlocked as exc:
+            # Older gh releases already return colored logs and do not recognize this flag.
+            if "unknown flag: --allow-escape-sequences" not in str(exc):
+                raise
+            return self._read_api(endpoint)
 
     def mark_ready(self, candidate: Candidate, number: int) -> None:
         """Verify the head immediately around the GitHub readiness transition."""

@@ -5,7 +5,11 @@ import re
 from .publication import PublicationBlocked
 
 
-_ANSI = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
+_ANSI = re.compile(
+    r"(?:\x1b\[|\x9b)[0-?]*[ -/]*[@-~]|"
+    r"(?:\x1b\]|\x9d)[^\x07\x1b\x9c]*(?:\x07|\x1b\\|\x9c)"
+)
+_CONTROL = re.compile(r"[\x00-\x08\x0b-\x1f\x7f-\x9f]")
 _TIMESTAMP = re.compile(r"^\d{4}-\d\d-\d\dT\S+Z ")
 _VITEST = re.compile(r"^\s*FAIL\s+(?P<path>[\w./-]+)\s+>\s+(?P<test>.+)$")
 _PLAYWRIGHT = re.compile(
@@ -30,7 +34,7 @@ def parse_test_failures(log, *, include_flaky=False):
     summary = None
     current = None
     for index, raw in enumerate(log.splitlines()):
-        line = _TIMESTAMP.sub("", _ANSI.sub("", raw)).rstrip()
+        line = _TIMESTAMP.sub("", _CONTROL.sub("", _ANSI.sub("", raw))).rstrip()
         section = _PLAYWRIGHT_SUMMARY.match(line)
         if section:
             summary = section[1]

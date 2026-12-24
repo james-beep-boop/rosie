@@ -58,7 +58,17 @@ class GitHubRemoteTests(unittest.TestCase):
             self.remote.job_log(123)
         self.assertNotIn("signature=secret", str(error.exception))
         run.assert_called_once()
+        self.assertIn("--allow-escape-sequences", run.call_args.args)
         sleep.assert_not_called()
+
+    @patch.object(GitHubRemote, "_run")
+    def test_job_log_reader_supports_older_gh_without_the_escape_flag(self, run):
+        run.side_effect = [subprocess.CalledProcessError(
+            1, "gh", stderr="unknown flag: --allow-escape-sequences\n"), "\x1b[31mFAIL\x1b[0m"]
+        self.assertEqual(self.remote.job_log(123), "\x1b[31mFAIL\x1b[0m")
+        first, second = [call.args for call in run.call_args_list]
+        self.assertEqual(first[:-1], second)
+        self.assertEqual(first[-1], "--allow-escape-sequences")
 
     @patch("rosie.github.sleep")
     @patch.object(GitHubRemote, "_run")
