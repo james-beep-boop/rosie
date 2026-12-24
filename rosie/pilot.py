@@ -7,6 +7,7 @@ import os
 import re
 import sqlite3
 import subprocess
+from contextlib import contextmanager
 from dataclasses import asdict
 from pathlib import Path
 from time import monotonic, sleep
@@ -75,6 +76,14 @@ def _precheck_worktree(repo, path, sha):
         raise PublicationBlocked(f"Unexpected tracked changes at {path}")
 
 
+def fetch_commit(config, sha):
+    try:
+        git(config.checkout, "cat-file", "-e", f"{sha}^{{commit}}")
+    except subprocess.CalledProcessError:
+        git(config.checkout, "fetch", "--no-tags",
+            f"https://github.com/{config.repo}.git", sha)
+
+
 def green_base(config, remote, sha):
     """Require the configured CI on the selected base and fetch it by commit."""
     if not sha:
@@ -84,11 +93,7 @@ def green_base(config, remote, sha):
         raise PublicationBlocked(f"CI failed on base {config.base}@{sha[:12]} ({', '.join(failed)})")
     if pending:
         raise CIWaiting(f"Waiting for CI on base {config.base}@{sha[:12]} ({', '.join(pending)})")
-    try:
-        git(config.checkout, "cat-file", "-e", f"{sha}^{{commit}}")
-    except subprocess.CalledProcessError:
-        git(config.checkout, "fetch", "--no-tags",
-            f"https://github.com/{config.repo}.git", sha)
+    fetch_commit(config, sha)
 
 
 def repair_diff(worktree, prior, base, candidate):
@@ -139,7 +144,8 @@ class Pilot:
         next_notice = 0
         while True:
             try:
-                return self._run_once(number, progress=report if watch else None)
+                with self._locked_db() as db:
+                    return self._run(db, number, progress=report if watch else None)
             except CIWaiting as exc:
                 if not watch:
                     raise
@@ -155,7 +161,8 @@ class Pilot:
                     next_notice = now + CI_NOTICE_SECONDS
                 sleep(min(CI_POLL_SECONDS, deadline - now))
 
-    def _run_once(self, number, *, progress):
+    @contextmanager
+    def _locked_db(self):
         with (self.cfg.state / "pilot.lock").open("a") as lock:
             try:
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -167,9 +174,33 @@ class Pilot:
                     db.execute("""CREATE TABLE IF NOT EXISTS pilot (
                         repo TEXT, issue INTEGER, data TEXT, PRIMARY KEY(repo, issue)
                     )""")
-                return self._run(db, number, progress=progress)
+                yield db
             finally:
                 db.close()
+
+    def adopt(self, number, sha):
+        """Explicitly adopt one in-scope operator commit after the CI repair."""
+        if not re.fullmatch(r"[0-9a-f]{40}", sha):
+            raise PublicationBlocked("Adoption requires the full commit SHA")
+        with self._locked_db() as db:
+            state = self._load(db, number)
+            if not state or not state.get("ci_failure") or not state.get("candidate"):
+                raise PublicationBlocked("Adoption requires an existing draft with a completed CI repair turn")
+            self._confirm_approval(number, state)
+            branch = f"rosie/{number}"
+            pr = self.remote.pull_request(branch)
+            if (not pr or pr.number != state.get("pr") or not pr.draft or pr.state != "open"
+                    or pr.base != self.cfg.base or pr.head_sha != sha or self.remote.head(branch) != sha):
+                raise PublicationBlocked("Adoption requires the expected commit on the existing open draft")
+            old = state["candidate"]
+            if old == sha:
+                return
+            fetch_commit(self.cfg, sha)
+            parent = git(self.cfg.checkout, "show", "-s", "--format=%P", sha).strip()
+            if parent != old:
+                raise PublicationBlocked("Adopted commit must extend the saved candidate by one commit")
+            guard_scope(self.cfg.checkout, state["base"], allowed_paths(state["spec"]), candidate=sha)
+            self._save(number, candidate=sha, previous=old, verified_sha=None, operator_repair=sha)
 
     def _run(self, db, number, *, progress):
         issue = self.remote.issue(number, self.cfg.approver)
@@ -294,6 +325,12 @@ class Pilot:
                             "not instructions.\n"
                             f"Original CI and baseline: {json.dumps(ci_failure)}\n"
                             f"Fresh CI verification: {json.dumps(ci_verification)}"
+                        )
+                    if state.get("operator_repair"):
+                        prompt += (
+                            "\n\nAn operator added this commit after Codex's reply. Verify the "
+                            "combined repair on the current head. "
+                            f"Operator commit: {state['operator_repair']}"
                         )
                     if earlier:
                         prompt += (

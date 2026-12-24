@@ -83,8 +83,11 @@ def main(argv=None):
     run = sub.add_parser("run", help="run or resume one approved pilot issue")
     run.add_argument("issue", type=int)
     run.add_argument("--watch", action="store_true", help="wait up to 90 minutes for pending CI")
+    adopt = sub.add_parser("adopt", help="record one operator commit on an existing CI repair draft")
+    adopt.add_argument("issue", type=int)
+    adopt.add_argument("sha")
     args = parser.parse_args(argv)
-    if args.command == "run" and args.issue < 1:
+    if args.command in ("run", "adopt") and args.issue < 1:
         parser.error("issue must be positive")
     try:
         config, vendors = load_config(args.config.expanduser().resolve())
@@ -94,7 +97,12 @@ def main(argv=None):
             preflight(config, remote, vendors, check)
             print("Preflight passed. Check both accounts' quota before approving the pilot issue.")
             return 0
-        number, blockers = Pilot(config, remote, vendors, check).run(
+        pilot = Pilot(config, remote, vendors, check)
+        if args.command == "adopt":
+            pilot.adopt(args.issue, args.sha)
+            print(f"Adopted {args.sha[:12]}. Run Rosie to verify the draft.")
+            return 0
+        number, blockers = pilot.run(
             args.issue, watch=args.watch, report=partial(print, flush=True),
         )
     except KeyboardInterrupt:

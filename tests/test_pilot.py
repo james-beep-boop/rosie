@@ -2,11 +2,12 @@ import json
 import sqlite3
 import tempfile
 import unittest
+from dataclasses import replace
 from pathlib import Path
 from unittest.mock import patch
 
 from rosie.cli import Config
-from rosie.pilot import Pilot, git
+from rosie.pilot import Pilot, git, worktree
 from rosie.publication import PublicationBlocked
 from rosie.readiness import CheckResult
 from rosie.sandbox import LocalCheck, LocalCheckRun
@@ -147,13 +148,16 @@ class PilotTests(unittest.TestCase):
         self.passed = True
         self.checked = []
 
-    def run_pilot(self, **options):
+    def pilot(self):
         def local(checkout, sha, check):
             self.assertEqual(git(checkout, "rev-parse", "HEAD").strip(), sha)
             self.checked.append(sha)
             return LocalCheckRun(CheckResult(check.name, sha, self.passed), "test output",
                                  None if self.passed else "failed")
-        return Pilot(self.config, self.remote, self.models, local).run(960, **options)
+        return Pilot(self.config, self.remote, self.models, local)
+
+    def run_pilot(self, **options):
+        return self.pilot().run(960, **options)
 
     def advance_main(self, path="upstream.txt"):
         (self.checkout / path).write_text("another change on main\n")
@@ -346,6 +350,49 @@ class PilotTests(unittest.TestCase):
         self.assertIn("Claude omitted verification", blockers[0])
         self.assertEqual(self.remote.ready, [])
         self.assertTrue(self.remote.pr.draft)
+
+    def publish_operator_edit(self, path):
+        checkout = self.checkout.parent / "operator"
+        worktree(self.checkout, checkout, self.remote.branch_head)
+        (checkout / path).write_text("operator repair\n")
+        git(checkout, "add", "--", path)
+        git(checkout, "commit", "-m", "Correct the issue after CI repair")
+        head = git(checkout, "rev-parse", "HEAD").strip()
+        self.remote.branch_head = head
+        self.remote.pr = replace(self.remote.pr, head_sha=head)
+        return head
+
+    def test_adoption_checks_the_exact_head_and_reverifies_both_repairs(self):
+        self.prepare_ci_failure_after_claude_repair()
+        self.run_pilot()
+        head = self.publish_operator_edit("app/poll.txt")
+        with self.assertRaisesRegex(PublicationBlocked, "expected commit"):
+            self.pilot().adopt(960, "e" * 40)
+        self.pilot().adopt(960, head)
+        self.pilot().adopt(960, head)
+        self.assertEqual(self.run_pilot(), (23, ("Required CI check needs a pass: unit",)))
+        self.assertEqual(self.checked[-1], head)
+        self.assertEqual(self.models.reviews, 2)
+
+        self.remote.record_ci(head)
+        self.models.resolutions.append(
+            {"id": "R2", "status": "resolved", "evidence": "Fresh browser assertion passed."}
+        )
+        self.assertEqual(self.run_pilot(), (23, ()))
+        prompt = self.models.review_prompts[-1]
+        for proof in (f"Operator commit: {head}", '"id": "R1"', '"id": "R2"'):
+            self.assertIn(proof, prompt)
+        self.assertEqual(self.remote.ready, [(head, 23)])
+        self.assertEqual(len(self.models.sessions), 3)
+        self.assertEqual(self.remote.pushes, 3)
+
+    def test_adoption_refuses_an_out_of_scope_edit(self):
+        self.prepare_ci_failure_after_claude_repair()
+        self.run_pilot()
+        head = self.publish_operator_edit("outside.txt")
+        with self.assertRaisesRegex(PublicationBlocked, "outside Allowed paths"):
+            self.pilot().adopt(960, head)
+        self.assertEqual(self.remote.ready, [])
 
     def test_unverified_claude_repair_blocks_before_ci_repair(self):
         self.models.findings = [POLL_FINDING]

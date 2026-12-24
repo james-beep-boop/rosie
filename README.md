@@ -106,6 +106,12 @@ and reruns local checks and Claude review. The updated head needs fresh
 CI. A merge conflict, a rewritten main, or an independent push to the PR
 branch stops the run for inspection.
 
+After a CI repair, an operator can push one in-scope commit directly
+on top of the saved draft head. Run `rosie adopt <issue> <full-sha>` to
+record that exact commit, then `rosie run <issue> --watch`. Adoption
+keeps the repair history and requires new local checks, green CI, and
+Claude verification on the updated draft.
+
 The pilot uses a fixed Codex/Claude pair. Verify the pair's headroom
 before starting a live run. Claude reviews the candidate and the isolated
 check results using read-only tools. The pilot prints status to the
