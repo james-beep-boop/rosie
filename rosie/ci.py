@@ -9,9 +9,11 @@ _ANSI = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
 _TIMESTAMP = re.compile(r"^\d{4}-\d\d-\d\dT\S+Z ")
 _VITEST = re.compile(r"^\s*FAIL\s+(?P<path>[\w./-]+)\s+>\s+(?P<test>.+)$")
 _PLAYWRIGHT = re.compile(
-    r"^\s*(?:\d+\)|\[\d+/\d+\])\s+\[(?P<browser>[^]]+)\]\s+›\s+"
+    r"^\s*(?:(?P<detail>\d+\))\s+|(?P<progress>\[\d+/\d+\])\s+)?\[(?P<browser>[^]]+)\]\s+›\s+"
     r"(?P<path>[\w./-]+):\d+:\d+\s+›\s+(?P<test>.+)$"
 )
+_PLAYWRIGHT_SUMMARY = re.compile(r"^\s*\d+\s+(failed|flaky|passed|skipped|interrupted|did not run)\b")
+_PLAYWRIGHT_FILL = re.compile(r"\s+─+$")
 _RETRY = re.compile(r"\s+\(retry #\d+\)$")
 _TEST_STEP = re.compile(r"^test:(?:unit|int|http|e2e)\b", re.IGNORECASE)
 _ASSERTION = re.compile(
@@ -21,31 +23,46 @@ _ASSERTION = re.compile(
 _MAX_FAILURES = 6
 
 
-def parse_test_failures(log):
-    """Extract test identities and their reported assertions from Vitest and Playwright."""
+def parse_test_failures(log, *, include_flaky=False):
+    """Extract terminal failures, with optional retry evidence for the base comparison."""
     results = {}
+    terminal = set()
+    summary = None
     current = None
     for index, raw in enumerate(log.splitlines()):
         line = _TIMESTAMP.sub("", _ANSI.sub("", raw)).rstrip()
+        section = _PLAYWRIGHT_SUMMARY.match(line)
+        if section:
+            summary = section[1]
+            current = None
+            continue
         match = _VITEST.match(line) or _PLAYWRIGHT.match(line)
         if match:
             fields = match.groupdict()
-            title = fields["test"]
+            title = _PLAYWRIGHT_FILL.sub("", fields["test"])
             retry = _RETRY.search(title) is not None
+            identity = (fields["path"], _RETRY.sub("", title), fields.get("browser") or "")
             current = None
-            progress = line.lstrip().startswith("[")
-            if not progress or retry:
-                identity = (fields["path"], _RETRY.sub("", title), fields.get("browser") or "")
-                lines = results.setdefault(identity, [])
-                if not progress:
-                    current = (lines, index)
+            if fields.get("progress"):
+                if retry:
+                    results.setdefault(identity, [])
+            elif fields.get("browser") and not fields.get("detail"):
+                if summary == "failed":
+                    terminal.add(identity)
+                if summary in ("failed", "flaky"):
+                    results.setdefault(identity, [])
+            else:
+                current = (results.setdefault(identity, []), index)
             continue
+        if line.strip():
+            summary = None
         if (current is not None and index - current[1] <= 30 and len(current[0]) < 12
                 and _ASSERTION.match(line)):
             detail = line.strip()[:300]
             if detail not in current[0]:
                 current[0].append(detail)
-    return results
+    return {identity: lines for identity, lines in results.items()
+            if include_flaky or not identity[2] or identity in terminal}
 
 
 def _jobs(remote, run):
@@ -97,7 +114,7 @@ def diagnose_failure(remote, candidate, base_sha, checks):
         base_job = base_jobs.get(job["name"])
         if not base_job or base_job["conclusion"] not in ("success", "failure"):
             raise PublicationBlocked(f"No completed matching base job {job['name']} at {base_sha[:12]}")
-        base_failures = parse_test_failures(remote.job_log(base_job["id"]))
+        base_failures = parse_test_failures(remote.job_log(base_job["id"]), include_flaky=True)
         shared = failures.keys() & base_failures.keys()
         if shared:
             identity = min(shared)

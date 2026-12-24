@@ -121,6 +121,8 @@ CI_LOG = """
     Error: expect(received).toBe(expected) // Object.is equality
     Expected: 1
     Received: 2
+  1 failed
+    [chromium] › tests/e2e/poll.spec.ts:23:3 › Polling › issues one request per tick
 """
 
 

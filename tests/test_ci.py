@@ -15,12 +15,30 @@ class CIEvidenceTests(unittest.TestCase):
             " Expected: 1\n"
             " Received: 2\n"
         )
-        self.assertEqual(parse_test_failures(log), {
+        self.assertEqual(parse_test_failures(log, include_flaky=True), {
             ("tests/e2e/poll.spec.ts", "flakes", "chromium"): [],
             ("tests/unit/poll.spec.ts", "timer > issues one request", ""): [
                 "AssertionError: expected 2 to be 1", "Expected: 1", "Received: 2",
             ],
         })
+
+    def test_playwright_handoff_uses_terminal_failures_and_preserves_base_flakes(self):
+        log = """
+  1) [chromium] › tests/e2e/poll.spec.ts:2:1 › fails ─────────
+     Error: expected 1 got 2
+  2) [chromium] › tests/e2e/poll.spec.ts:4:1 › recovers ───────
+     Error: expected title to be visible
+  1 failed
+     [chromium] › tests/e2e/poll.spec.ts:2:1 › fails ───
+  1 flaky
+     [chromium] › tests/e2e/poll.spec.ts:4:1 › recovers
+  25 passed (1m)
+"""
+        self.assertEqual(parse_test_failures(log), {
+            ("tests/e2e/poll.spec.ts", "fails", "chromium"): ["Error: expected 1 got 2"],
+        })
+        self.assertIn(("tests/e2e/poll.spec.ts", "recovers", "chromium"),
+                      parse_test_failures(log, include_flaky=True))
 
     def test_gate_evidence_uses_the_failed_shard_and_verifies_its_test_step(self):
         remote = Mock()
@@ -43,7 +61,8 @@ class CIEvidenceTests(unittest.TestCase):
                 3: [shard(3, "success", "skipped")]}
         remote.workflow_jobs.side_effect = lambda run: jobs[run["id"]]
         remote.job_log.side_effect = lambda job_id: {
-            101: "1) [chromium] › tests/e2e/poll.spec.ts:2:1 › keeps polling\n Error: expected 1 got 2",
+            101: ("1) [chromium] › tests/e2e/poll.spec.ts:2:1 › keeps polling\n Error: expected 1 got 2\n"
+                  " 1 failed\n [chromium] › tests/e2e/poll.spec.ts:2:1 › keeps polling"),
             201: "[1/1] [chromium] › tests/e2e/poll.spec.ts:2:1 › keeps polling\n 1 passed",
         }[job_id]
 
