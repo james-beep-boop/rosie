@@ -5,11 +5,17 @@ import os
 import re
 import subprocess
 from pathlib import Path
+from time import sleep
 from urllib.parse import quote, urlencode
 
 from .publication import Candidate, PublicationBlocked, PullRequest
 
 SHA = re.compile(r"[0-9a-f]{40}")
+_TRANSIENT_READ = re.compile(
+    r"\bHTTP 5\d\d\b|connection reset|connection refused|TLS handshake timeout|"
+    r"temporary failure in name resolution|i/o timeout|unexpected EOF|context deadline exceeded",
+    re.IGNORECASE,
+)
 
 
 class GitHubRemote:
@@ -28,11 +34,32 @@ class GitHubRemote:
         )
         return result.stdout
 
-    def _api(self, endpoint: str, *args: str):
-        return json.loads(self._run(
-            "gh", "api", "--hostname", "github.com",
-            f"repos/{self.repo}/{endpoint}", *args
-        ))
+    def _api(self, endpoint: str, *args: str, method="GET"):
+        if method == "GET":
+            return json.loads(self._read_api(endpoint, *args))
+        return json.loads(self._run("gh", "api", "--hostname", "github.com",
+                                    f"repos/{self.repo}/{endpoint}", "--method", method, *args))
+
+    def _read_api(self, endpoint, *args):
+        command = ("gh", "api", "--hostname", "github.com",
+                   f"repos/{self.repo}/{endpoint}", "--method", "GET", *args)
+        # Reads are safe to repeat. Pushes and PR mutations use the publication journal instead.
+        for delay in (2, 5, None):
+            try:
+                return self._run(*command)
+            except subprocess.TimeoutExpired:
+                detail = "request timed out"
+                transient = True
+            except subprocess.CalledProcessError as exc:
+                stderr = exc.stderr or ""
+                transient = bool(_TRANSIENT_READ.search(stderr))
+                # Redirect errors can contain signed Actions log URLs.
+                detail = re.sub(r"https?://\S+", "[URL]", stderr).strip()
+                detail = " ".join(detail.split())[:300] or f"gh exited with status {exc.returncode}"
+            if not transient or delay is None:
+                path = endpoint.split("?", 1)[0]
+                raise PublicationBlocked(f"GitHub read failed for {path}: {detail}")
+            sleep(delay)
 
     def head(self, branch: str) -> str | None:
         ref = f"refs/heads/{branch}"
@@ -76,10 +103,10 @@ class GitHubRemote:
         if candidate.repo != self.repo:
             raise ValueError("Candidate belongs to a different repository")
         self._api(
-            "pulls", "--method", "POST",
+            "pulls",
             "-f", f"title={candidate.title}", "-f", f"head={candidate.branch}",
             "-f", f"base={candidate.base}", "-F", "draft=true",
-            "-f", f"body={candidate.spec}\n\nCloses #{candidate.issue}",
+            "-f", f"body={candidate.spec}\n\nCloses #{candidate.issue}", method="POST",
         )
 
     def issue(self, number: int, approver: str) -> dict:
@@ -143,11 +170,7 @@ class GitHubRemote:
         return [job for page in pages for job in page["jobs"] if job["status"] == "completed"]
 
     def job_log(self, job_id):
-        try:
-            return self._run("gh", "api", "--hostname", "github.com",
-                             f"repos/{self.repo}/actions/jobs/{job_id}/logs")
-        except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as exc:
-            raise PublicationBlocked(f"Could not read GitHub Actions job log {job_id}") from exc
+        return self._read_api(f"actions/jobs/{job_id}/logs")
 
     def mark_ready(self, candidate: Candidate, number: int) -> None:
         """Verify the head immediately around the GitHub readiness transition."""

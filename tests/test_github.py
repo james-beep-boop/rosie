@@ -5,7 +5,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from rosie.github import GitHubRemote
-from rosie.publication import Candidate
+from rosie.publication import Candidate, PublicationBlocked
 from rosie.readiness import CheckResult, incomplete_ci
 
 
@@ -38,6 +38,37 @@ class GitHubRemoteTests(unittest.TestCase):
             {"ref": "refs/heads/rosie/70", "object": {"sha": "a" * 40}},
         ])
         self.assertIsNone(self.remote.head("rosie/7"))
+
+    @patch("rosie.github.sleep")
+    @patch.object(GitHubRemote, "_run")
+    def test_branch_read_retries_transient_error(self, run, sleep):
+        run.side_effect = [subprocess.CalledProcessError(1, "gh", stderr="gh: Bad Gateway (HTTP 502)"),
+                           json.dumps([{"ref": "refs/heads/rosie/7", "object": {"sha": self.candidate.sha}}])]
+        self.assertEqual(self.remote.head("rosie/7"), self.candidate.sha)
+        self.assertEqual(run.call_count, 2)
+        sleep.assert_called_once_with(2)
+
+    @patch("rosie.github.sleep")
+    @patch.object(GitHubRemote, "_run")
+    def test_permission_error_is_reported_without_retry_or_signed_url(self, run, sleep):
+        run.side_effect = subprocess.CalledProcessError(
+            1, "gh", stderr="gh: Forbidden (HTTP 403) downloading https://example.test/?signature=secret",
+        )
+        with self.assertRaisesRegex(PublicationBlocked, r"actions/jobs/123/logs: gh: Forbidden \(HTTP 403\).+\[URL\]") as error:
+            self.remote.job_log(123)
+        self.assertNotIn("signature=secret", str(error.exception))
+        run.assert_called_once()
+        sleep.assert_not_called()
+
+    @patch("rosie.github.sleep")
+    @patch.object(GitHubRemote, "_run")
+    def test_draft_creation_does_not_retry_an_ambiguous_post(self, run, sleep):
+        run.side_effect = subprocess.CalledProcessError(1, "gh", stderr="gh: Bad Gateway (HTTP 502)")
+        with self.assertRaises(subprocess.CalledProcessError):
+            self.remote.create_draft(self.candidate)
+        run.assert_called_once()
+        self.assertIn("POST", run.call_args.args)
+        sleep.assert_not_called()
 
     @patch.object(GitHubRemote, "_api")
     def test_checks_distinguish_pending_failed_and_missing_on_exact_commit(self, api):
