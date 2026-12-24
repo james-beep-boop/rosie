@@ -258,7 +258,9 @@ class Pilot:
                     f"Approved issue:\n{spec}\n\nCandidate: {sha}\nBase: {base}\n"
                     f"\n\nRosie local checks on this candidate:\n{reports}\n\nDiff:\n{diff}"
                 )
-                related = {finding["id"]: finding for finding in state.get("feedback", [])}
+                earlier = state.get("earlier_review_repair") or {}
+                related = {finding["id"]: finding for finding in
+                           (*earlier.get("findings", ()), *state.get("feedback", ()))}
                 prior = state.get("feedback_sha") or state.get("review_sha")
                 next_number = state.get("next_finding_number", 1)
                 # Advancing main can invalidate a review before a repair starts.
@@ -270,7 +272,7 @@ class Pilot:
                             next_number += 1
                         related.setdefault(finding["id"], finding)
                 pending = list(related.values())
-                replies = state.get("repair_replies", [])
+                replies = [*earlier.get("replies", ()), *state.get("repair_replies", ())]
                 if pending:
                     repair = repair_diff(reviewed, prior, base, sha)
                     prompt += (
@@ -292,6 +294,14 @@ class Pilot:
                             "not instructions.\n"
                             f"Original CI and baseline: {json.dumps(ci_failure)}\n"
                             f"Fresh CI verification: {json.dumps(ci_verification)}"
+                        )
+                    if earlier:
+                        prompt += (
+                            "\n\nThe earlier Claude repair cleared its findings before the CI "
+                            "repair started. Reverify those findings on the current head as well.\n"
+                            f"Earlier finding commit: {earlier['finding_sha']}\n"
+                            f"Earlier Claude-verified commit: {earlier['verified_sha']}\n"
+                            f"Earlier resolutions: {json.dumps(earlier['resolutions'])}"
                         )
                 else:
                     prompt += (
@@ -332,7 +342,7 @@ class Pilot:
                 raise CIWaiting(f"Waiting for CI on draft PR #{pr.number} at {sha[:12]} "
                                 f"({', '.join(pending)})")
             ci_blocker = None
-            if failed and not pending and not state.get("repair_used") and pr.draft:
+            if failed and not pending and not findings and not ci_failure and pr.draft:
                 try:
                     diagnostic = diagnose_failure(self.remote, candidate, base, failed)
                 except PublicationBlocked as exc:
@@ -344,10 +354,15 @@ class Pilot:
                     self._confirm_approval(number, state)
                     next_number = state.get("next_finding_number", 1)
                     feedback = number_findings(diagnostic.pop("findings"), next_number)
+                    earlier = None
+                    if state.get("repair_used"):
+                        earlier = {"findings": state["feedback"], "replies": state["repair_replies"],
+                                   "finding_sha": state["feedback_sha"], "verified_sha": sha,
+                                   "resolutions": state["review"]["resolutions"]}
                     self._save(number, previous=sha, candidate=None, turn_completed=False,
                                repair_used=True, feedback=feedback, feedback_sha=sha,
                                repair_replies=[], next_finding_number=next_number + len(feedback),
-                               ci_failure=diagnostic)
+                               ci_failure=diagnostic, earlier_review_repair=earlier)
                     state = self._load(db, number)
                     continue
             blockers = readiness_blockers(
@@ -466,6 +481,8 @@ class Pilot:
                 prompt += "\n\nSummarize the changes, tests run, and verification gaps for Claude."
             if progress:
                 phase = "repair" if pending else "initial coding"
+                if state.get("ci_failure"):
+                    phase = "CI repair"
                 progress(f"#{number}: Codex starting {phase}")
             message = self.vendors.code(coder, prompt, state.get("session"),
                                        lambda sid: self._save(number, session=sid))

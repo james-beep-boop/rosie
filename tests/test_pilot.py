@@ -295,6 +295,72 @@ class PilotTests(unittest.TestCase):
         self.assertEqual(self.remote.ready, [])
         self.assertTrue(self.remote.pr.draft)
 
+    def prepare_ci_failure_after_claude_repair(self):
+        self.models.findings = [POLL_FINDING]
+        self.assertEqual(self.run_pilot(), (23, ("Required CI check needs a pass: unit",)))
+        self.assertEqual(self.models.sessions, [None, "session-1"])
+        reviewed = self.remote.branch_head
+        self.remote.record_ci(reviewed, conclusion="failure", log=CI_LOG)
+        self.remote.record_ci(self.base, event="push")
+        return reviewed
+
+    def test_resume_a_claude_repaired_draft_with_one_ci_repair(self):
+        reviewed = self.prepare_ci_failure_after_claude_repair()
+        self.assertEqual(self.run_pilot(), (23, ("Required CI check needs a pass: unit",)))
+        repaired = self.remote.branch_head
+        self.assertNotEqual(repaired, reviewed)
+        self.assertEqual(self.models.sessions, [None, "session-1", "session-1"])
+        self.assertEqual(self.models.reviews, 2)
+        self.assertIn('"id": "R2"', self.models.code_prompts[-1])
+        self.assertNotIn('"id": "R1"', self.models.code_prompts[-1])
+
+        self.remote.record_ci(repaired, conclusion="failure", log=CI_LOG)
+        self.assertEqual(self.run_pilot(), (23, ("Required CI check needs a pass: unit",)))
+        self.assertEqual(len(self.models.sessions), 3)
+        self.assertEqual(self.models.reviews, 2)
+        self.assertEqual(self.remote.ready, [])
+
+        self.remote.failed.remove(repaired)
+        self.remote.record_ci(repaired)
+        self.models.resolutions.append(
+            {"id": "R2", "status": "resolved", "evidence": "Fresh browser assertion passed."}
+        )
+        self.assertEqual(self.run_pilot(), (23, ()))
+        prompt = self.models.review_prompts[-1]
+        for text in ('"id": "R1"', '"id": "R2"', "Earlier Claude-verified commit:", reviewed,
+                     "Fresh CI verification:", repaired):
+            self.assertIn(text, prompt)
+        self.assertEqual(self.remote.ready, [(repaired, 23)])
+        self.assertEqual((self.remote.pushes, self.remote.creates), (3, 1))
+
+    def test_earlier_claude_finding_must_be_reverified_after_ci_repair(self):
+        self.prepare_ci_failure_after_claude_repair()
+        self.run_pilot()
+        self.remote.record_ci(self.remote.branch_head)
+        self.models.resolutions = [
+            {"id": "R2", "status": "resolved", "evidence": "Fresh browser assertion passed."},
+        ]
+        _, blockers = self.run_pilot()
+        self.assertEqual(len(blockers), 1)
+        self.assertIn("Unresolved review finding: R1", blockers[0])
+        self.assertIn("Claude omitted verification", blockers[0])
+        self.assertEqual(self.remote.ready, [])
+        self.assertTrue(self.remote.pr.draft)
+
+    def test_unverified_claude_repair_blocks_before_ci_repair(self):
+        self.models.findings = [POLL_FINDING]
+        self.models.resolutions = [
+            {"id": "R1", "status": "unverified", "evidence": "No supporting assertion."},
+        ]
+        self.run_pilot()
+        self.remote.record_ci(self.remote.branch_head, conclusion="failure", log=CI_LOG)
+        self.remote.record_ci(self.base, event="push")
+        _, blockers = self.run_pilot()
+        self.assertIn("Required CI check needs a pass: unit", blockers)
+        self.assertIn("Unresolved review finding: R1", blockers[-1])
+        self.assertEqual(self.models.sessions, [None, "session-1"])
+        self.assertEqual(self.remote.ready, [])
+
     @patch("rosie.pilot.sleep")
     @patch("rosie.pilot.monotonic", side_effect=[0, 30, 300])
     def test_watch_repeats_the_wait_notice_and_checks_approval_on_resume(self, clock, sleep):
