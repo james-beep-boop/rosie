@@ -71,12 +71,17 @@ Once the selected Lesson3 issue has the `rosie` label and then an
 owner-applied `approved` label, set `issue_number` to its number and run:
 
 ```sh
-rosie run "$issue_number"
+rosie run "$issue_number" --watch
 ```
 
-Repeat the command once CI finishes. It reuses its candidate and PR.
-A pending check or blocking finding leaves the PR in draft and prints
-the reason. Successful readiness prints the PR link for human review.
+Watch mode prints when Codex, local checks, and Claude start work. It
+polls pending GitHub checks every 30 seconds for up to 90 minutes and
+repeats an unchanged wait notice every five minutes. The notice shows
+which commit and checks are pending. Rosie resumes using the recorded
+candidate and PR. A failed check or an unresolved
+review finding keeps the PR in draft. Successful readiness prints the
+PR link for human review. Run without `--watch` for a single pass.
+After an interruption or timeout, run the command again to resume.
 On a repair, Rosie gives Codex the numbered findings and sends its
 replies, the repair diff, and fresh check results back to Claude.
 Only explicit, evidence-backed resolutions close previous findings.

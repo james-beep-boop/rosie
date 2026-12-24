@@ -9,11 +9,21 @@ import sqlite3
 import subprocess
 from dataclasses import asdict
 from pathlib import Path
+from time import monotonic, sleep
 
 from .handoff import coder_replies, number_findings, reconcile_review
 from .publication import Candidate, PublicationBlocked, PublicationJournal, publish
-from .readiness import CheckResult, ReviewResult, readiness_blockers
+from .readiness import CheckResult, ReviewResult, incomplete_ci, readiness_blockers
 from .sandbox import run_local_check
+
+
+CI_POLL_SECONDS = 30
+CI_NOTICE_SECONDS = 5 * 60
+CI_WATCH_SECONDS = 90 * 60
+
+
+class CIWaiting(PublicationBlocked):
+    """Required checks on the selected commit have not finished yet."""
 
 
 def git(path, *args):
@@ -68,13 +78,32 @@ def green_base(config, remote, sha):
     """Require the configured CI on the selected base and fetch it by commit."""
     if not sha:
         raise PublicationBlocked("The configured base branch is missing")
-    if not set(config.ci) <= {r.name for r in remote.check_results(sha) if r.passed}:
-        raise PublicationBlocked("Required CI checks on the base must be green")
+    pending, failed = incomplete_ci(config.ci, sha, remote.check_results(sha))
+    if failed:
+        raise PublicationBlocked(f"CI failed on base {config.base}@{sha[:12]} ({', '.join(failed)})")
+    if pending:
+        raise CIWaiting(f"Waiting for CI on base {config.base}@{sha[:12]} ({', '.join(pending)})")
     try:
         git(config.checkout, "cat-file", "-e", f"{sha}^{{commit}}")
     except subprocess.CalledProcessError:
         git(config.checkout, "fetch", "--no-tags",
             f"https://github.com/{config.repo}.git", sha)
+
+
+def repair_diff(worktree, prior, base, candidate):
+    """Compare the two candidates on the same base without including upstream changes."""
+    try:
+        prior_tree = git(worktree, "merge-tree", "--write-tree", prior, base).strip()
+    except subprocess.CalledProcessError as exc:
+        if exc.returncode != 1:
+            raise
+        # A repair may itself have resolved the conflict with main. Use two base-relative
+        # patches in that case: the current one is already in the review prompt.
+        old_base = git(worktree, "merge-base", prior, base).strip()
+        old_diff = git(worktree, "diff", "--no-ext-diff", old_base, prior, "--")
+        return ("The previous candidate conflicts with the current base. Compare its task patch "
+                "below with the current task patch above.\n\nPrevious task patch:\n" + old_diff)
+    return git(worktree, "diff", "--no-ext-diff", prior_tree, candidate, "--")
 
 
 class Pilot:
@@ -102,8 +131,30 @@ class Pilot:
                          (self.cfg.repo, issue)).fetchone()
         return json.loads(row[0]) if row else {}
 
-    def run(self, number):
+    def run(self, number, *, watch=False, report=print):
         """Take one task through local verification, review, publication, and CI."""
+        deadline = None
+        last_notice = None
+        next_notice = 0
+        while True:
+            try:
+                return self._run_once(number, progress=report if watch else None)
+            except CIWaiting as exc:
+                if not watch:
+                    raise
+                now = monotonic()
+                if deadline is None:
+                    deadline = now + CI_WATCH_SECONDS
+                if now >= deadline:
+                    raise PublicationBlocked(f"CI watch timed out. {exc}") from exc
+                notice = str(exc)
+                if notice != last_notice or now >= next_notice:
+                    report(notice)
+                    last_notice = notice
+                    next_notice = now + CI_NOTICE_SECONDS
+                sleep(min(CI_POLL_SECONDS, deadline - now))
+
+    def _run_once(self, number, *, progress):
         with (self.cfg.state / "pilot.lock").open("a") as lock:
             try:
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -115,11 +166,11 @@ class Pilot:
                     db.execute("""CREATE TABLE IF NOT EXISTS pilot (
                         repo TEXT, issue INTEGER, data TEXT, PRIMARY KEY(repo, issue)
                     )""")
-                return self._run(db, number)
+                return self._run(db, number, progress=progress)
             finally:
                 db.close()
 
-    def _run(self, db, number):
+    def _run(self, db, number, *, progress):
         issue = self.remote.issue(number, self.cfg.approver)
         dependencies = self.remote.incomplete_dependencies(number)
         if dependencies:
@@ -149,7 +200,7 @@ class Pilot:
         while True:
             sha = state.get("candidate")
             if not sha:
-                sha = self._code(number, state, coder, paths)
+                sha = self._code(number, state, coder, paths, progress)
                 state = self._load(db, number)
             base = state["base"]
             if self._recover_base(number, state, paths):
@@ -162,6 +213,8 @@ class Pilot:
                 _precheck_worktree(self.cfg.checkout, check_dir, sha)
                 local = []
                 for check in self.cfg.checks:
+                    if progress:
+                        progress(f"#{number}: running local check {check.name} on {sha[:12]}")
                     run = self.check_runner(check_dir, sha, check)
                     (folder / f"{sha}-{check.name}.log").write_text(run.output)
                     if not run.result.passed:
@@ -207,7 +260,7 @@ class Pilot:
                 pending = list(related.values())
                 replies = state.get("repair_replies", [])
                 if pending:
-                    repair_diff = git(reviewed, "diff", "--no-ext-diff", prior, sha, "--")
+                    repair = repair_diff(reviewed, prior, base, sha)
                     prompt += (
                         "\n\nVerify each previous finding by its ID on the current candidate. "
                         "Use resolved only when you can cite the code path or named recorded "
@@ -216,13 +269,15 @@ class Pilot:
                         "problem persists, and unverified if evidence is insufficient. "
                         "List only genuinely new problems under findings.\n"
                         f"Previous candidate: {prior}\nPrevious findings: {json.dumps(pending)}\n"
-                        f"Codex replies: {json.dumps(replies)}\nRepair diff:\n{repair_diff}"
+                        f"Codex replies: {json.dumps(replies)}\nRepair diff:\n{repair}"
                     )
                 else:
                     prompt += (
                         f"\n\nCodex report (claims to verify):\n{state.get('coder_message') or 'None'}"
                         "\n\nThere are no previous findings to resolve. Return resolutions: []."
                     )
+                if progress:
+                    progress(f"#{number}: Claude reviewing {sha[:12]}")
                 review = reconcile_review(self.vendors.review(reviewed, prompt), pending, next_number)
                 if git(reviewed, "status", "--porcelain", "--untracked-files=no"):
                     raise PublicationBlocked("Reviewer changed tracked files")
@@ -247,10 +302,16 @@ class Pilot:
                 state = self._load(db, number)
                 continue
             local_results = tuple(CheckResult(**record) for record in state["local"])
+            ci_results = self.remote.check_results(sha)
+            if progress:
+                pending, failed = incomplete_ci(self.cfg.ci, sha, ci_results)
+                if pending and not failed:
+                    raise CIWaiting(f"Waiting for CI on draft PR #{pr.number} at {sha[:12]} "
+                                    f"({', '.join(pending)})")
             blockers = readiness_blockers(
                 pr.head_sha, candidate_sha=sha, required_local=checknames,
                 required_ci=self.cfg.ci, local_results=local_results,
-                ci_results=self.remote.check_results(sha),
+                ci_results=ci_results,
                 review=ReviewResult(sha, True, tuple(
                     f"{f.get('id', 'Review')} {f['severity']} {f['path']}: {f['scenario']}"
                     + (f" ({f['verification']})" if f.get("verification") else "")
@@ -307,7 +368,7 @@ class Pilot:
         if (issue.get("body") or "", issue["title"]) != (state["spec"], state["title"]):
             raise PublicationBlocked("The approved issue changed during the run")
 
-    def _code(self, number, state, coder, paths):
+    def _code(self, number, state, coder, paths, progress):
         start = state.get("previous") or state["base"]
         if not coder.exists():
             worktree(self.cfg.checkout, coder, start)
@@ -351,6 +412,9 @@ class Pilot:
                 )
             else:
                 prompt += "\n\nSummarize the changes, tests run, and verification gaps for Claude."
+            if progress:
+                phase = "repair" if pending else "initial coding"
+                progress(f"#{number}: Codex starting {phase}")
             message = self.vendors.code(coder, prompt, state.get("session"),
                                        lambda sid: self._save(number, session=sid))
             replies = coder_replies(message, pending) if pending else []
