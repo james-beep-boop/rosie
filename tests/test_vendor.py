@@ -1,3 +1,5 @@
+import json
+import sys
 import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -7,6 +9,20 @@ from rosie.vendor import Vendors, parse_review
 
 
 class VendorTests(unittest.TestCase):
+    def test_claude_failure_with_empty_stderr_reports_the_structured_error(self):
+        root = Path(self.enterContext(TemporaryDirectory()))
+        for directory in ("codex-home", "claude-home"):
+            (root / directory).mkdir()
+        runner = Vendors(Path("/bin/true"), Path("/bin/true"), root / "codex-home",
+                         root / "claude-home", 5)
+        event = json.dumps({"type": "result", "subtype": "error_during_execution",
+                            "is_error": True, "errors": ["Subscription limit reached"]})
+        program = f"print({event!r}); raise SystemExit(1)"
+        with patch.object(runner, "_command", return_value=[sys.executable, "-c", program]):
+            with self.assertRaisesRegex(RuntimeError,
+                                        "Claude CLI exited with status 1: Subscription limit reached"):
+                runner.review(root, "Review the candidate.")
+
     def test_codex_helpers_remain_next_to_the_sandboxed_binary(self):
         with TemporaryDirectory() as temp:
             root = Path(temp)

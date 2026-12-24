@@ -41,11 +41,33 @@ REVIEW_SCHEMA = {
 }
 
 
+def _claude_error(event: dict) -> str:
+    """Read only explicitly reported Claude errors, never ordinary review output."""
+    kind = event.get("type")
+    if kind == "assistant" and isinstance(event.get("error"), str) and event["error"]:
+        return str(event["error"])[:1000]
+    subtype = event.get("subtype")
+    if kind != "result" or not (event.get("is_error") is True
+                                or isinstance(subtype, str) and subtype.startswith("error_")):
+        return ""
+    errors = event.get("errors")
+    if isinstance(errors, list):
+        for item in errors:
+            if isinstance(item, str) and item.strip():
+                return item.strip()[:1000]
+    result = event.get("result")
+    if isinstance(result, str) and result.strip():
+        return result.strip()[:1000]
+    return subtype[:1000] if isinstance(subtype, str) and subtype.startswith("error_") else ""
+
+
 def parse_review(result: dict) -> dict:
     """Reject a failed, ambiguous, or malformed Claude review."""
     review = result.get("structured_output")
     if result.get("is_error") is not False or result.get("subtype") != "success":
-        raise RuntimeError("Claude did not complete the review successfully")
+        detail = _claude_error(result)
+        raise RuntimeError("Claude did not complete the review successfully"
+                           + (f": {detail}" if detail else ""))
     if not isinstance(review, dict) or set(review) != set(REVIEW_SCHEMA["required"]):
         raise RuntimeError("Claude review did not match the required schema")
     if not isinstance(review["test_changes_approved"], bool):
@@ -158,8 +180,11 @@ class Vendors:
                 stdin.seek(0)
                 # Persist the session ID while the turn is still running.
                 events, reader_errors = [], []
+                is_claude = variable == "CLAUDE_CONFIG_DIR"
+                reported_error = ""
 
                 def read_events(stream):
+                    nonlocal reported_error
                     try:
                         for line in stream:
                             try:
@@ -168,6 +193,8 @@ class Vendors:
                                 continue
                             if isinstance(event, dict):
                                 events[:] = [event]
+                                if is_claude:
+                                    reported_error = _claude_error(event) or reported_error
                                 if on_event:
                                     on_event(event)
                     except Exception as exc:
@@ -195,8 +222,10 @@ class Vendors:
                         raise RuntimeError("Could not record model session") from reader_errors[0]
                     if process.returncode:
                         err.seek(max(0, err.tell() - 4096))
-                        detail = err.read(4096).decode(errors="replace").strip()
-                        raise RuntimeError(f"Model CLI exited with status {process.returncode}: {detail}")
+                        stderr = err.read(4096).decode(errors="replace").strip()
+                        name = "Claude" if is_claude else "Codex"
+                        detail = reported_error or stderr or "the CLI returned no error details"
+                        raise RuntimeError(f"{name} CLI exited with status {process.returncode}: {detail}")
             return events
 
     def code(self, worktree, prompt, session, save_session):
