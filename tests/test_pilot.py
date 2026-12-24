@@ -23,8 +23,11 @@ class GitHub(FakeGitHub):
         self.failed = set()
         self.ready = []
         self.blocked = []
+        self.approved = True
 
     def issue(self, number, approver):
+        if not self.approved:
+            raise PublicationBlocked("Approval withdrawn")
         return {"title": "Adjust polling", "body": "Add timer coverage.\nAllowed paths: app/"}
 
     def incomplete_dependencies(self, number):
@@ -123,19 +126,24 @@ class PilotTests(unittest.TestCase):
         self.remote.base = git(self.checkout, "rev-parse", "HEAD").strip()
         return self.remote.base
 
-    @patch("rosie.pilot.time.sleep")
+    @patch("rosie.pilot.sleep")
     def test_watch_resumes_on_green_draft_without_running_models_again(self, sleep):
         notices = []
         sleep.side_effect = lambda _: self.remote.green.add(self.remote.branch_head)
         self.assertEqual(self.run_pilot(watch=True, report=notices.append), (23, ()))
         head = self.remote.branch_head
-        self.assertEqual(notices, [f"Waiting for CI on draft PR #23 at {head[:12]} (unit)"])
+        self.assertEqual(notices, [
+            "#960: Codex starting initial coding",
+            f"#960: running local check unit on {head[:12]}",
+            f"#960: Claude reviewing {head[:12]}",
+            f"Waiting for CI on draft PR #23 at {head[:12]} (unit)",
+        ])
         self.assertEqual(self.remote.ready, [(head, 23)])
         self.assertEqual(self.checked, [head])
         self.assertEqual((self.remote.pushes, self.remote.creates, self.models.reviews), (1, 1, 1))
         self.assertEqual(self.models.sessions, [None])
 
-    @patch("rosie.pilot.time.sleep")
+    @patch("rosie.pilot.sleep")
     def test_watch_leaves_unverified_r1_as_the_only_blocker_after_green_ci(self, sleep):
         self.models.findings = [POLL_FINDING]
         self.models.resolutions = [
@@ -152,7 +160,7 @@ class PilotTests(unittest.TestCase):
         self.assertEqual((self.remote.pushes, self.remote.creates, self.models.reviews), (2, 1, 2))
         self.assertEqual(self.models.sessions, [None, "session-1"])
 
-    @patch("rosie.pilot.time.sleep")
+    @patch("rosie.pilot.sleep")
     def test_watch_follows_moving_base_and_waits_for_the_new_candidate(self, sleep):
         self.run_pilot()
         original = self.remote.branch_head
@@ -173,7 +181,7 @@ class PilotTests(unittest.TestCase):
         sleep.side_effect = advance
         self.assertEqual(self.run_pilot(watch=True, report=notices.append), (23, ()))
         head = self.remote.branch_head
-        self.assertEqual(notices, [
+        self.assertEqual([notice for notice in notices if notice.startswith("Waiting for CI")], [
             f"Waiting for CI on draft PR #23 at {original[:12]} (unit)",
             f"Waiting for CI on base main@{bases[0][:12]} (unit)",
             f"Waiting for CI on draft PR #23 at {head[:12]} (unit)",
@@ -184,7 +192,7 @@ class PilotTests(unittest.TestCase):
         self.assertEqual(self.models.sessions, [None])
         self.assertEqual(self.models.reviews, 2)
 
-    @patch("rosie.pilot.time.sleep")
+    @patch("rosie.pilot.sleep")
     def test_watch_stops_when_draft_ci_finishes_red(self, sleep):
         sleep.side_effect = lambda _: self.remote.failed.add(self.remote.branch_head)
         self.assertEqual(self.run_pilot(watch=True, report=lambda _: None),
@@ -193,9 +201,27 @@ class PilotTests(unittest.TestCase):
         self.assertEqual(self.remote.ready, [])
         self.assertEqual(self.models.sessions, [None])
 
+    @patch("rosie.pilot.sleep")
+    @patch("rosie.pilot.monotonic", side_effect=[0, 30, 300])
+    def test_watch_repeats_the_wait_notice_and_checks_approval_on_resume(self, clock, sleep):
+        notices = []
+
+        def withdraw_after_three_polls(_):
+            if sleep.call_count == 3:
+                self.remote.approved = False
+                self.remote.green.add(self.remote.branch_head)
+
+        sleep.side_effect = withdraw_after_three_polls
+        with self.assertRaisesRegex(PublicationBlocked, "Approval withdrawn"):
+            self.run_pilot(watch=True, report=notices.append)
+        head = self.remote.branch_head
+        self.assertEqual(notices.count(f"Waiting for CI on draft PR #23 at {head[:12]} (unit)"), 2)
+        self.assertTrue(self.remote.pr.draft)
+        self.assertEqual(self.remote.ready, [])
+
     @patch("rosie.pilot.CI_WATCH_SECONDS", 5)
-    @patch("rosie.pilot.time.sleep")
-    @patch("rosie.pilot.time.monotonic", side_effect=[100, 105])
+    @patch("rosie.pilot.sleep")
+    @patch("rosie.pilot.monotonic", side_effect=[100, 105])
     def test_watch_has_a_bounded_wait_when_base_has_no_green_ci(self, clock, sleep):
         self.remote.pending.add(self.base)
         with self.assertRaisesRegex(PublicationBlocked, "CI watch timed out.*base main"):

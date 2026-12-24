@@ -7,9 +7,9 @@ import os
 import re
 import sqlite3
 import subprocess
-import time
 from dataclasses import asdict
 from pathlib import Path
+from time import monotonic, sleep
 
 from .handoff import coder_replies, number_findings, reconcile_review
 from .publication import Candidate, PublicationBlocked, PublicationJournal, publish
@@ -18,6 +18,7 @@ from .sandbox import run_local_check
 
 
 CI_POLL_SECONDS = 30
+CI_NOTICE_SECONDS = 5 * 60
 CI_WATCH_SECONDS = 90 * 60
 
 
@@ -118,24 +119,26 @@ class Pilot:
         """Take one task through local verification, review, publication, and CI."""
         deadline = None
         last_notice = None
+        next_notice = 0
         while True:
             try:
-                return self._run_once(number, watch=watch)
+                return self._run_once(number, progress=report if watch else None)
             except CIWaiting as exc:
                 if not watch:
                     raise
-                now = time.monotonic()
+                now = monotonic()
                 if deadline is None:
                     deadline = now + CI_WATCH_SECONDS
                 if now >= deadline:
                     raise PublicationBlocked(f"CI watch timed out. {exc}") from exc
                 notice = str(exc)
-                if notice != last_notice:
+                if notice != last_notice or now >= next_notice:
                     report(notice)
                     last_notice = notice
-                time.sleep(min(CI_POLL_SECONDS, deadline - now))
+                    next_notice = now + CI_NOTICE_SECONDS
+                sleep(min(CI_POLL_SECONDS, deadline - now))
 
-    def _run_once(self, number, *, watch):
+    def _run_once(self, number, *, progress):
         with (self.cfg.state / "pilot.lock").open("a") as lock:
             try:
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -147,11 +150,11 @@ class Pilot:
                     db.execute("""CREATE TABLE IF NOT EXISTS pilot (
                         repo TEXT, issue INTEGER, data TEXT, PRIMARY KEY(repo, issue)
                     )""")
-                return self._run(db, number, watch=watch)
+                return self._run(db, number, progress=progress)
             finally:
                 db.close()
 
-    def _run(self, db, number, *, watch):
+    def _run(self, db, number, *, progress):
         issue = self.remote.issue(number, self.cfg.approver)
         dependencies = self.remote.incomplete_dependencies(number)
         if dependencies:
@@ -181,7 +184,7 @@ class Pilot:
         while True:
             sha = state.get("candidate")
             if not sha:
-                sha = self._code(number, state, coder, paths)
+                sha = self._code(number, state, coder, paths, progress)
                 state = self._load(db, number)
             base = state["base"]
             if self._recover_base(number, state, paths):
@@ -194,6 +197,8 @@ class Pilot:
                 _precheck_worktree(self.cfg.checkout, check_dir, sha)
                 local = []
                 for check in self.cfg.checks:
+                    if progress:
+                        progress(f"#{number}: running local check {check.name} on {sha[:12]}")
                     run = self.check_runner(check_dir, sha, check)
                     (folder / f"{sha}-{check.name}.log").write_text(run.output)
                     if not run.result.passed:
@@ -255,6 +260,8 @@ class Pilot:
                         f"\n\nCodex report (claims to verify):\n{state.get('coder_message') or 'None'}"
                         "\n\nThere are no previous findings to resolve. Return resolutions: []."
                     )
+                if progress:
+                    progress(f"#{number}: Claude reviewing {sha[:12]}")
                 review = reconcile_review(self.vendors.review(reviewed, prompt), pending, next_number)
                 if git(reviewed, "status", "--porcelain", "--untracked-files=no"):
                     raise PublicationBlocked("Reviewer changed tracked files")
@@ -280,7 +287,7 @@ class Pilot:
                 continue
             local_results = tuple(CheckResult(**record) for record in state["local"])
             ci_results = self.remote.check_results(sha)
-            if watch:
+            if progress:
                 pending, failed = incomplete_ci(self.cfg.ci, sha, ci_results)
                 if pending and not failed:
                     raise CIWaiting(f"Waiting for CI on draft PR #{pr.number} at {sha[:12]} "
@@ -345,7 +352,7 @@ class Pilot:
         if (issue.get("body") or "", issue["title"]) != (state["spec"], state["title"]):
             raise PublicationBlocked("The approved issue changed during the run")
 
-    def _code(self, number, state, coder, paths):
+    def _code(self, number, state, coder, paths, progress):
         start = state.get("previous") or state["base"]
         if not coder.exists():
             worktree(self.cfg.checkout, coder, start)
@@ -389,6 +396,9 @@ class Pilot:
                 )
             else:
                 prompt += "\n\nSummarize the changes, tests run, and verification gaps for Claude."
+            if progress:
+                phase = "repair" if pending else "initial coding"
+                progress(f"#{number}: Codex starting {phase}")
             message = self.vendors.code(coder, prompt, state.get("session"),
                                        lambda sid: self._save(number, session=sid))
             replies = coder_replies(message, pending) if pending else []
