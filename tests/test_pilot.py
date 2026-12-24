@@ -3,6 +3,7 @@ import sqlite3
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from rosie.cli import Config
 from rosie.pilot import Pilot, git
@@ -18,6 +19,8 @@ class GitHub(FakeGitHub):
         super().__init__()
         self.base = base
         self.green = set()
+        self.pending = set()
+        self.failed = set()
         self.ready = []
         self.blocked = []
 
@@ -31,7 +34,10 @@ class GitHub(FakeGitHub):
         return self.base if branch == "main" else super().head(branch)
 
     def check_results(self, sha):
-        return (CheckResult("unit", sha, sha == self.base or sha in self.green),)
+        if sha in self.failed:
+            return (CheckResult("unit", sha, False),)
+        passed = sha not in self.pending and (sha == self.base or sha in self.green)
+        return (CheckResult("unit", sha, passed, pending=not passed),)
 
     def mark_ready(self, candidate, number):
         self.ready.append((candidate.sha, number))
@@ -102,13 +108,13 @@ class PilotTests(unittest.TestCase):
         self.passed = True
         self.checked = []
 
-    def run_pilot(self):
+    def run_pilot(self, **options):
         def local(checkout, sha, check):
             self.assertEqual(git(checkout, "rev-parse", "HEAD").strip(), sha)
             self.checked.append(sha)
             return LocalCheckRun(CheckResult(check.name, sha, self.passed), "test output",
                                  None if self.passed else "failed")
-        return Pilot(self.config, self.remote, self.models, local).run(960)
+        return Pilot(self.config, self.remote, self.models, local).run(960, **options)
 
     def advance_main(self, path="upstream.txt"):
         (self.checkout / path).write_text("another change on main\n")
@@ -116,6 +122,86 @@ class PilotTests(unittest.TestCase):
         git(self.checkout, "commit", "-m", "Upstream change")
         self.remote.base = git(self.checkout, "rev-parse", "HEAD").strip()
         return self.remote.base
+
+    @patch("rosie.pilot.time.sleep")
+    def test_watch_resumes_on_green_draft_without_running_models_again(self, sleep):
+        notices = []
+        sleep.side_effect = lambda _: self.remote.green.add(self.remote.branch_head)
+        self.assertEqual(self.run_pilot(watch=True, report=notices.append), (23, ()))
+        head = self.remote.branch_head
+        self.assertEqual(notices, [f"Waiting for CI on draft PR #23 at {head[:12]} (unit)"])
+        self.assertEqual(self.remote.ready, [(head, 23)])
+        self.assertEqual(self.checked, [head])
+        self.assertEqual((self.remote.pushes, self.remote.creates, self.models.reviews), (1, 1, 1))
+        self.assertEqual(self.models.sessions, [None])
+
+    @patch("rosie.pilot.time.sleep")
+    def test_watch_leaves_unverified_r1_as_the_only_blocker_after_green_ci(self, sleep):
+        self.models.findings = [POLL_FINDING]
+        self.models.resolutions = [
+            {"id": "R1", "status": "unverified", "evidence": "No check covers both panels."}
+        ]
+        sleep.side_effect = lambda _: self.remote.green.add(self.remote.branch_head)
+        self.assertEqual(self.run_pilot(watch=True, report=lambda _: None), (23, (
+            "Unresolved review finding: R1 P1 app/poll.txt: Two panels are visible "
+            "(No check covers both panels.)",
+        )))
+        sleep.assert_called_once()
+        self.assertTrue(self.remote.pr.draft)
+        self.assertEqual(self.remote.ready, [])
+        self.assertEqual((self.remote.pushes, self.remote.creates, self.models.reviews), (2, 1, 2))
+        self.assertEqual(self.models.sessions, [None, "session-1"])
+
+    @patch("rosie.pilot.time.sleep")
+    def test_watch_follows_moving_base_and_waits_for_the_new_candidate(self, sleep):
+        self.run_pilot()
+        original = self.remote.branch_head
+        notices = []
+        bases = []
+
+        def advance(_):
+            if not bases:
+                bases.append(self.advance_main())
+                self.remote.pending.add(bases[0])
+                self.remote.green.add(original)
+            elif self.remote.pending:
+                self.assertEqual(self.remote.branch_head, original)
+                self.remote.pending.clear()
+            else:
+                self.remote.green.add(self.remote.branch_head)
+
+        sleep.side_effect = advance
+        self.assertEqual(self.run_pilot(watch=True, report=notices.append), (23, ()))
+        head = self.remote.branch_head
+        self.assertEqual(notices, [
+            f"Waiting for CI on draft PR #23 at {original[:12]} (unit)",
+            f"Waiting for CI on base main@{bases[0][:12]} (unit)",
+            f"Waiting for CI on draft PR #23 at {head[:12]} (unit)",
+        ])
+        self.assertEqual(git(self.checkout, "show", "-s", "--format=%P", head).split(),
+                         [original, bases[0]])
+        self.assertEqual(self.remote.ready, [(head, 23)])
+        self.assertEqual(self.models.sessions, [None])
+        self.assertEqual(self.models.reviews, 2)
+
+    @patch("rosie.pilot.time.sleep")
+    def test_watch_stops_when_draft_ci_finishes_red(self, sleep):
+        sleep.side_effect = lambda _: self.remote.failed.add(self.remote.branch_head)
+        self.assertEqual(self.run_pilot(watch=True, report=lambda _: None),
+                         (23, ("Required CI check needs a pass: unit",)))
+        sleep.assert_called_once()
+        self.assertEqual(self.remote.ready, [])
+        self.assertEqual(self.models.sessions, [None])
+
+    @patch("rosie.pilot.CI_WATCH_SECONDS", 5)
+    @patch("rosie.pilot.time.sleep")
+    @patch("rosie.pilot.time.monotonic", side_effect=[100, 105])
+    def test_watch_has_a_bounded_wait_when_base_has_no_green_ci(self, clock, sleep):
+        self.remote.pending.add(self.base)
+        with self.assertRaisesRegex(PublicationBlocked, "CI watch timed out.*base main"):
+            self.run_pilot(watch=True, report=lambda _: None)
+        sleep.assert_called_once_with(5)
+        self.assertEqual(self.models.sessions, [])
 
     def test_moving_main_refreshes_draft_and_requires_new_checks_and_review(self):
         self.run_pilot()

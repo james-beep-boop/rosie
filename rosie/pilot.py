@@ -7,13 +7,22 @@ import os
 import re
 import sqlite3
 import subprocess
+import time
 from dataclasses import asdict
 from pathlib import Path
 
 from .handoff import coder_replies, number_findings, reconcile_review
 from .publication import Candidate, PublicationBlocked, PublicationJournal, publish
-from .readiness import CheckResult, ReviewResult, readiness_blockers
+from .readiness import CheckResult, ReviewResult, incomplete_ci, readiness_blockers
 from .sandbox import run_local_check
+
+
+CI_POLL_SECONDS = 30
+CI_WATCH_SECONDS = 90 * 60
+
+
+class CIWaiting(PublicationBlocked):
+    """Required checks on the selected commit have not finished yet."""
 
 
 def git(path, *args):
@@ -68,8 +77,11 @@ def green_base(config, remote, sha):
     """Require the configured CI on the selected base and fetch it by commit."""
     if not sha:
         raise PublicationBlocked("The configured base branch is missing")
-    if not set(config.ci) <= {r.name for r in remote.check_results(sha) if r.passed}:
-        raise PublicationBlocked("Required CI checks on the base must be green")
+    pending, failed = incomplete_ci(config.ci, sha, remote.check_results(sha))
+    if failed:
+        raise PublicationBlocked(f"CI failed on base {config.base}@{sha[:12]} ({', '.join(failed)})")
+    if pending:
+        raise CIWaiting(f"Waiting for CI on base {config.base}@{sha[:12]} ({', '.join(pending)})")
     try:
         git(config.checkout, "cat-file", "-e", f"{sha}^{{commit}}")
     except subprocess.CalledProcessError:
@@ -102,8 +114,28 @@ class Pilot:
                          (self.cfg.repo, issue)).fetchone()
         return json.loads(row[0]) if row else {}
 
-    def run(self, number):
+    def run(self, number, *, watch=False, report=print):
         """Take one task through local verification, review, publication, and CI."""
+        deadline = None
+        last_notice = None
+        while True:
+            try:
+                return self._run_once(number, watch=watch)
+            except CIWaiting as exc:
+                if not watch:
+                    raise
+                now = time.monotonic()
+                if deadline is None:
+                    deadline = now + CI_WATCH_SECONDS
+                if now >= deadline:
+                    raise PublicationBlocked(f"CI watch timed out. {exc}") from exc
+                notice = str(exc)
+                if notice != last_notice:
+                    report(notice)
+                    last_notice = notice
+                time.sleep(min(CI_POLL_SECONDS, deadline - now))
+
+    def _run_once(self, number, *, watch):
         with (self.cfg.state / "pilot.lock").open("a") as lock:
             try:
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -115,11 +147,11 @@ class Pilot:
                     db.execute("""CREATE TABLE IF NOT EXISTS pilot (
                         repo TEXT, issue INTEGER, data TEXT, PRIMARY KEY(repo, issue)
                     )""")
-                return self._run(db, number)
+                return self._run(db, number, watch=watch)
             finally:
                 db.close()
 
-    def _run(self, db, number):
+    def _run(self, db, number, *, watch):
         issue = self.remote.issue(number, self.cfg.approver)
         dependencies = self.remote.incomplete_dependencies(number)
         if dependencies:
@@ -247,10 +279,16 @@ class Pilot:
                 state = self._load(db, number)
                 continue
             local_results = tuple(CheckResult(**record) for record in state["local"])
+            ci_results = self.remote.check_results(sha)
+            if watch:
+                pending, failed = incomplete_ci(self.cfg.ci, sha, ci_results)
+                if pending and not failed:
+                    raise CIWaiting(f"Waiting for CI on draft PR #{pr.number} at {sha[:12]} "
+                                    f"({', '.join(pending)})")
             blockers = readiness_blockers(
                 pr.head_sha, candidate_sha=sha, required_local=checknames,
                 required_ci=self.cfg.ci, local_results=local_results,
-                ci_results=self.remote.check_results(sha),
+                ci_results=ci_results,
                 review=ReviewResult(sha, True, tuple(
                     f"{f.get('id', 'Review')} {f['severity']} {f['path']}: {f['scenario']}"
                     + (f" ({f['verification']})" if f.get("verification") else "")

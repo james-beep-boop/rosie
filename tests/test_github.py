@@ -6,6 +6,7 @@ from unittest.mock import patch
 
 from rosie.github import GitHubRemote
 from rosie.publication import Candidate
+from rosie.readiness import CheckResult, incomplete_ci
 
 
 class GitHubRemoteTests(unittest.TestCase):
@@ -37,3 +38,26 @@ class GitHubRemoteTests(unittest.TestCase):
             {"ref": "refs/heads/rosie/70", "object": {"sha": "a" * 40}},
         ])
         self.assertIsNone(self.remote.head("rosie/7"))
+
+    @patch.object(GitHubRemote, "_api")
+    def test_checks_distinguish_pending_failed_and_missing_on_exact_commit(self, api):
+        sha = self.candidate.sha
+        api.side_effect = [
+            [[{"id": 1, "context": "external", "state": "pending"}]],
+            [{"check_runs": [
+                {"id": 1, "name": "gate", "head_sha": sha,
+                 "status": "completed", "conclusion": "failure"},
+                {"id": 2, "name": "gate", "head_sha": sha,
+                 "status": "in_progress", "conclusion": None},
+                {"id": 3, "name": "gate", "head_sha": "a" * 40,
+                 "status": "completed", "conclusion": "success"},
+                {"id": 4, "name": "lint", "head_sha": sha,
+                 "status": "completed", "conclusion": "failure"},
+                {"id": 5, "name": "unit", "head_sha": sha,
+                 "status": "completed", "conclusion": "success"},
+            ]}],
+        ]
+        results = self.remote.check_results(sha)
+        self.assertIn(CheckResult("unit", sha, True), results)
+        self.assertEqual(incomplete_ci(("gate", "external", "lint", "unit", "browser"), sha, results),
+                         (("gate", "external", "browser"), ("lint",)))

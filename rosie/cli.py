@@ -82,6 +82,7 @@ def main(argv=None):
     sub.add_parser("preflight", help="verify the host, login profiles, and local checks")
     run = sub.add_parser("run", help="run or resume one approved pilot issue")
     run.add_argument("issue", type=int)
+    run.add_argument("--watch", action="store_true", help="wait up to 90 minutes for pending CI")
     args = parser.parse_args(argv)
     if args.command == "run" and args.issue < 1:
         parser.error("issue must be positive")
@@ -93,7 +94,12 @@ def main(argv=None):
             preflight(config, remote, vendors, check)
             print("Preflight passed. Check both accounts' quota before approving the pilot issue.")
             return 0
-        number, blockers = Pilot(config, remote, vendors, check).run(args.issue)
+        number, blockers = Pilot(config, remote, vendors, check).run(
+            args.issue, watch=args.watch, report=partial(print, flush=True),
+        )
+    except KeyboardInterrupt:
+        print("Rosie interrupted. Run the same command to resume.", file=sys.stderr)
+        return 130
     except (PublicationBlocked, CheckBoundaryError, OSError, KeyError, ValueError, RuntimeError,
             subprocess.SubprocessError) as exc:
         print(f"Rosie stopped: {exc}", file=sys.stderr)

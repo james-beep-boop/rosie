@@ -118,11 +118,16 @@ class GitHubRemote:
         checks = [run for page in runs for run in page["check_runs"]]
         results = {}
         for status in sorted(statuses, key=lambda status: status["id"]):
-            results[status["context"]] = status["state"] == "success"
+            name, state = status["context"], status["state"]
+            results[name] = CheckResult(name, sha, state == "success",
+                                        pending=state in ("expected", "pending"))
         for run in sorted(checks, key=lambda run: run["id"]):
             if run["head_sha"] == sha:
-                results[run["name"]] = run["status"] == "completed" and run["conclusion"] == "success"
-        return tuple(CheckResult(name, sha, passed) for name, passed in results.items())
+                name = run["name"]
+                completed = run["status"] == "completed"
+                results[name] = CheckResult(name, sha, completed and run["conclusion"] == "success",
+                                            pending=not completed)
+        return tuple(results.values())
 
     def mark_ready(self, candidate: Candidate, number: int) -> None:
         """Verify the head immediately around the GitHub readiness transition."""

@@ -8,6 +8,7 @@ class CheckResult:
     name: str
     sha: str
     passed: bool
+    pending: bool = False
 
 
 @dataclass(frozen=True)
@@ -15,6 +16,19 @@ class ReviewResult:
     sha: str
     valid: bool
     blocking_findings: tuple[str, ...] = ()
+
+
+def incomplete_ci(required, sha, results):
+    """Separate required CI that can still pass from completed failures."""
+    latest = {result.name: result for result in results if result.sha == sha}
+    pending, failed = [], []
+    for name in required:
+        result = latest.get(name)
+        if result is None or result.pending:
+            pending.append(name)
+        elif not result.passed:
+            failed.append(name)
+    return tuple(pending), tuple(failed)
 
 
 def readiness_blockers(
