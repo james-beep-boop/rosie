@@ -5,7 +5,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from rosie.github import GitHubRemote
-from rosie.publication import Candidate
+from rosie.publication import Candidate, PublicationBlocked
 from rosie.readiness import CheckResult, incomplete_ci
 
 
@@ -39,6 +39,47 @@ class GitHubRemoteTests(unittest.TestCase):
         ])
         self.assertIsNone(self.remote.head("rosie/7"))
 
+    @patch("rosie.github.sleep")
+    @patch.object(GitHubRemote, "_run")
+    def test_branch_read_retries_transient_error(self, run, sleep):
+        run.side_effect = [subprocess.CalledProcessError(1, "gh", stderr="gh: Bad Gateway (HTTP 502)"),
+                           json.dumps([{"ref": "refs/heads/rosie/7", "object": {"sha": self.candidate.sha}}])]
+        self.assertEqual(self.remote.head("rosie/7"), self.candidate.sha)
+        self.assertEqual(run.call_count, 2)
+        sleep.assert_called_once_with(2)
+
+    @patch("rosie.github.sleep")
+    @patch.object(GitHubRemote, "_run")
+    def test_permission_error_is_reported_without_retry_or_signed_url(self, run, sleep):
+        run.side_effect = subprocess.CalledProcessError(
+            1, "gh", stderr="gh: Forbidden (HTTP 403) downloading https://example.test/?signature=secret",
+        )
+        with self.assertRaisesRegex(PublicationBlocked, r"actions/jobs/123/logs: gh: Forbidden \(HTTP 403\).+\[URL\]") as error:
+            self.remote.job_log(123)
+        self.assertNotIn("signature=secret", str(error.exception))
+        run.assert_called_once()
+        self.assertIn("--allow-escape-sequences", run.call_args.args)
+        sleep.assert_not_called()
+
+    @patch.object(GitHubRemote, "_run")
+    def test_job_log_reader_supports_older_gh_without_the_escape_flag(self, run):
+        run.side_effect = [subprocess.CalledProcessError(
+            1, "gh", stderr="unknown flag: --allow-escape-sequences\n"), "\x1b[31mFAIL\x1b[0m"]
+        self.assertEqual(self.remote.job_log(123), "\x1b[31mFAIL\x1b[0m")
+        first, second = [call.args for call in run.call_args_list]
+        self.assertEqual(first[:-1], second)
+        self.assertEqual(first[-1], "--allow-escape-sequences")
+
+    @patch("rosie.github.sleep")
+    @patch.object(GitHubRemote, "_run")
+    def test_draft_creation_does_not_retry_an_ambiguous_post(self, run, sleep):
+        run.side_effect = subprocess.CalledProcessError(1, "gh", stderr="gh: Bad Gateway (HTTP 502)")
+        with self.assertRaises(subprocess.CalledProcessError):
+            self.remote.create_draft(self.candidate)
+        run.assert_called_once()
+        self.assertIn("POST", run.call_args.args)
+        sleep.assert_not_called()
+
     @patch.object(GitHubRemote, "_api")
     def test_checks_distinguish_pending_failed_and_missing_on_exact_commit(self, api):
         sha = self.candidate.sha
@@ -61,3 +102,18 @@ class GitHubRemoteTests(unittest.TestCase):
         self.assertIn(CheckResult("unit", sha, True), results)
         self.assertEqual(incomplete_ci(("gate", "external", "lint", "unit", "browser"), sha, results),
                          (("gate", "external", "browser"), ("lint",)))
+
+    @patch.object(GitHubRemote, "_api")
+    def test_ci_lookup_filters_run_head_branch_and_event_then_pins_attempt(self, api):
+        sha = self.candidate.sha
+        run = {"id": 12, "workflow_id": 7, "head_sha": sha, "head_branch": "rosie/7",
+               "event": "pull_request", "run_attempt": 2}
+        api.side_effect = [
+            [{"workflow_runs": [run, run | {"id": 9}, run | {"id": 13, "head_sha": "a" * 40},
+                                 run | {"id": 14, "head_branch": "other"},
+                                 run | {"id": 15, "event": "push"}]}],
+            [{"jobs": [{"id": 100, "status": "completed"}]}],
+        ]
+        self.assertEqual(self.remote.workflow_runs(sha, "rosie/7", "pull_request"), {7: run})
+        self.assertEqual(self.remote.workflow_jobs(run), [{"id": 100, "status": "completed"}])
+        api.assert_called_with("actions/runs/12/attempts/2/jobs?per_page=100", "--paginate", "--slurp")

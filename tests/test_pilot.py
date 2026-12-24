@@ -24,6 +24,9 @@ class GitHub(FakeGitHub):
         self.ready = []
         self.blocked = []
         self.approved = True
+        self.runs = {}
+        self.jobs = {}
+        self.logs = {}
 
     def issue(self, number, approver):
         if not self.approved:
@@ -44,6 +47,29 @@ class GitHub(FakeGitHub):
 
     def mark_ready(self, candidate, number):
         self.ready.append((candidate.sha, number))
+
+    def workflow_runs(self, sha, branch, event):
+        return self.runs.get((sha, branch, event), {})
+
+    def workflow_jobs(self, run):
+        return self.jobs[run["id"]]
+
+    def job_log(self, job_id):
+        return self.logs[job_id]
+
+    def record_ci(self, sha, *, event="pull_request", conclusion="success", log=""):
+        run_id = len(self.runs) + 1
+        branch = "main" if event == "push" else "rosie/960"
+        url = f"https://github.com/owner/repo/actions/runs/{run_id}"
+        self.runs[sha, branch, event] = {17: {
+            "id": run_id, "workflow_id": 17, "status": "completed", "run_attempt": 1,
+            "html_url": url,
+        }}
+        self.jobs[run_id] = [{"id": run_id * 10, "name": "unit", "conclusion": conclusion,
+                              "html_url": f"{url}/job/{run_id * 10}",
+                              "steps": [{"name": "test:e2e", "conclusion": conclusion}]}]
+        self.logs[run_id * 10] = log
+        (self.green if conclusion == "success" else self.failed).add(sha)
 
 
 class Models:
@@ -88,6 +114,16 @@ POLL_FINDING = {
     "expected": "One request per tick", "observed": "Two timers each issue a request",
     "evidence_kind": "inferred", "command": "test shared polling",
 }
+
+CI_LOG = """
+  1) [chromium] › tests/e2e/poll.spec.ts:23:3 › Polling › issues one request per tick
+
+    Error: expect(received).toBe(expected) // Object.is equality
+    Expected: 1
+    Received: 2
+  1 failed
+    [chromium] › tests/e2e/poll.spec.ts:23:3 › Polling › issues one request per tick
+"""
 
 
 class PilotTests(unittest.TestCase):
@@ -195,11 +231,69 @@ class PilotTests(unittest.TestCase):
     @patch("rosie.pilot.sleep")
     def test_watch_stops_when_draft_ci_finishes_red(self, sleep):
         sleep.side_effect = lambda _: self.remote.failed.add(self.remote.branch_head)
-        self.assertEqual(self.run_pilot(watch=True, report=lambda _: None),
-                         (23, ("Required CI check needs a pass: unit",)))
+        self.assertEqual(self.run_pilot(watch=True, report=lambda _: None), (23, (
+            "Required CI check needs a pass: unit",
+            "Could not identify one completed Actions attempt for the failed draft checks",
+        )))
         sleep.assert_called_once()
         self.assertEqual(self.remote.ready, [])
         self.assertEqual(self.models.sessions, [None])
+
+    def prepare_ci_failure(self, base_log=""):
+        self.run_pilot()
+        original = self.remote.branch_head
+        self.remote.record_ci(original, conclusion="failure", log=CI_LOG)
+        self.remote.record_ci(self.base, event="push", log=base_log)
+        return original
+
+    def test_ci_handoff_waits_for_fresh_ci_and_then_gives_claude_all_evidence(self):
+        original = self.prepare_ci_failure()
+        self.assertEqual(self.run_pilot(), (23, ("Required CI check needs a pass: unit",)))
+        repaired = self.remote.branch_head
+        self.assertNotEqual(repaired, original)
+        self.assertEqual(self.models.reviews, 1)
+        self.assertEqual(self.models.sessions, [None, "session-1"])
+        handoff = self.models.code_prompts[1]
+        for item in ("tests/e2e/poll.spec.ts", "Expected: 1", "Received: 2", original, self.base):
+            self.assertIn(item, handoff)
+
+        # The aggregate check alone is insufficient if the original workflow did not run.
+        self.remote.green.add(repaired)
+        with self.assertRaisesRegex(PublicationBlocked, "No passing CI verification"):
+            self.run_pilot()
+        self.assertEqual(self.models.reviews, 1)
+        self.remote.record_ci(repaired)
+        self.assertEqual(self.run_pilot(), (23, ()))
+        verify_prompt = self.models.review_prompts[1]
+        for item in (original, self.base, repaired, "Expected: 1", "Received: 2", "Repair diff:",
+                     "Fresh CI verification:", "Added the polling assertion.", "/runs/3/job/30"):
+            self.assertIn(item, verify_prompt)
+        self.assertEqual(self.remote.ready, [(repaired, 23)])
+        self.assertEqual((self.remote.pushes, self.remote.creates), (2, 1))
+
+    def test_ci_failure_also_seen_on_base_does_not_use_a_coder_turn(self):
+        original = self.prepare_ci_failure(base_log=CI_LOG)
+        number, blockers = self.run_pilot()
+        self.assertEqual(number, 23)
+        self.assertIn(f"Same failure on base {self.base[:12]}", blockers[-1])
+        self.assertEqual(self.models.sessions, [None])
+        self.assertEqual(self.remote.branch_head, original)
+        self.assertTrue(self.remote.pr.draft)
+
+    def test_unverified_ci_repair_stays_a_draft_once_fresh_ci_is_green(self):
+        self.prepare_ci_failure()
+        self.run_pilot()
+        self.remote.record_ci(self.remote.branch_head)
+        self.models.resolutions = [
+            {"id": "R1", "status": "unverified", "evidence": "The scenario was not checked."},
+        ]
+        number, blockers = self.run_pilot()
+        self.assertEqual(number, 23)
+        self.assertEqual(len(blockers), 1)
+        self.assertIn("Unresolved review finding: R1", blockers[0])
+        self.assertIn("The scenario was not checked.", blockers[0])
+        self.assertEqual(self.remote.ready, [])
+        self.assertTrue(self.remote.pr.draft)
 
     @patch("rosie.pilot.sleep")
     @patch("rosie.pilot.monotonic", side_effect=[0, 30, 300])

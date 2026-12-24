@@ -5,11 +5,17 @@ import os
 import re
 import subprocess
 from pathlib import Path
+from time import sleep
 from urllib.parse import quote, urlencode
 
 from .publication import Candidate, PublicationBlocked, PullRequest
 
 SHA = re.compile(r"[0-9a-f]{40}")
+_TRANSIENT_READ = re.compile(
+    r"\bHTTP 5\d\d\b|connection reset|connection refused|TLS handshake timeout|"
+    r"temporary failure in name resolution|i/o timeout|unexpected EOF|context deadline exceeded",
+    re.IGNORECASE,
+)
 
 
 class GitHubRemote:
@@ -28,11 +34,32 @@ class GitHubRemote:
         )
         return result.stdout
 
-    def _api(self, endpoint: str, *args: str):
-        return json.loads(self._run(
-            "gh", "api", "--hostname", "github.com",
-            f"repos/{self.repo}/{endpoint}", *args
-        ))
+    def _api(self, endpoint: str, *args: str, method="GET"):
+        if method == "GET":
+            return json.loads(self._read_api(endpoint, *args))
+        return json.loads(self._run("gh", "api", "--hostname", "github.com",
+                                    f"repos/{self.repo}/{endpoint}", "--method", method, *args))
+
+    def _read_api(self, endpoint, *args):
+        command = ("gh", "api", "--hostname", "github.com",
+                   f"repos/{self.repo}/{endpoint}", "--method", "GET", *args)
+        # Reads are safe to repeat. Pushes and PR mutations use the publication journal instead.
+        for delay in (2, 5, None):
+            try:
+                return self._run(*command)
+            except subprocess.TimeoutExpired:
+                detail = "request timed out"
+                transient = True
+            except subprocess.CalledProcessError as exc:
+                stderr = exc.stderr or ""
+                transient = bool(_TRANSIENT_READ.search(stderr))
+                # Redirect errors can contain signed Actions log URLs.
+                detail = re.sub(r"https?://\S+", "[URL]", stderr).strip()
+                detail = " ".join(detail.split())[:300] or f"gh exited with status {exc.returncode}"
+            if not transient or delay is None:
+                path = endpoint.split("?", 1)[0]
+                raise PublicationBlocked(f"GitHub read failed for {path}: {detail}")
+            sleep(delay)
 
     def head(self, branch: str) -> str | None:
         ref = f"refs/heads/{branch}"
@@ -76,10 +103,10 @@ class GitHubRemote:
         if candidate.repo != self.repo:
             raise ValueError("Candidate belongs to a different repository")
         self._api(
-            "pulls", "--method", "POST",
+            "pulls",
             "-f", f"title={candidate.title}", "-f", f"head={candidate.branch}",
             "-f", f"base={candidate.base}", "-F", "draft=true",
-            "-f", f"body={candidate.spec}\n\nCloses #{candidate.issue}",
+            "-f", f"body={candidate.spec}\n\nCloses #{candidate.issue}", method="POST",
         )
 
     def issue(self, number: int, approver: str) -> dict:
@@ -128,6 +155,30 @@ class GitHubRemote:
                 results[name] = CheckResult(name, sha, completed and run["conclusion"] == "success",
                                             pending=not completed)
         return tuple(results.values())
+
+    def workflow_runs(self, sha, branch, event):
+        """Find the latest Actions run per workflow for exactly this commit and ref."""
+        query = urlencode({"head_sha": sha, "branch": branch, "event": event, "per_page": 100})
+        pages = self._api(f"actions/runs?{query}", "--paginate", "--slurp")
+        runs = [run for page in pages for run in page["workflow_runs"]
+                if run["head_sha"] == sha and run["head_branch"] == branch and run["event"] == event]
+        return {run["workflow_id"]: run for run in sorted(runs, key=lambda run: run["id"])}
+
+    def workflow_jobs(self, run):
+        pages = self._api(f"actions/runs/{run['id']}/attempts/{run['run_attempt']}/jobs?per_page=100",
+                          "--paginate", "--slurp")
+        return [job for page in pages for job in page["jobs"] if job["status"] == "completed"]
+
+    def job_log(self, job_id):
+        endpoint = f"actions/jobs/{job_id}/logs"
+        # stdout is captured and the CI parser strips terminal controls before using it.
+        try:
+            return self._read_api(endpoint, "--allow-escape-sequences")
+        except PublicationBlocked as exc:
+            # Older gh releases already return colored logs and do not recognize this flag.
+            if "unknown flag: --allow-escape-sequences" not in str(exc):
+                raise
+            return self._read_api(endpoint)
 
     def mark_ready(self, candidate: Candidate, number: int) -> None:
         """Verify the head immediately around the GitHub readiness transition."""

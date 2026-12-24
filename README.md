@@ -85,6 +85,16 @@ After an interruption or timeout, run the command again to resume.
 On a repair, Rosie gives Codex the numbered findings and sends its
 replies, the repair diff, and fresh check results back to Claude.
 Only explicit, evidence-backed resolutions close previous findings.
+Rosie can also spend that one repair turn on a GitHub Actions failure
+with a Vitest or Playwright assertion. The supervisor's GitHub login
+needs Actions read access for job logs. Rosie checks the matching job and
+test steps on the candidate's exact base commit before handing the
+failure to Codex. If the same test failed on the base, the comparison
+is unavailable, or the logs cannot identify a test failure, the draft
+stays blocked for inspection. After a repair, Claude gets the original
+assertion, the base comparison, Codex's reply, the repair diff, and the
+matching successful CI jobs and steps on the new head. Claude must
+still explicitly verify the finding before the draft becomes ready.
 State, findings, and bounded check output are under
 `~/.local/state/rosie` by default. If main advances while the PR is a
 draft, Rosie waits for green base CI, integrates main into the candidate,
