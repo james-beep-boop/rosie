@@ -26,6 +26,7 @@ class CIEvidenceTests(unittest.TestCase):
         log = """
   1) [chromium] › tests/e2e/poll.spec.ts:2:1 › fails ─────────
      Error: expected 1 got 2
+     Locator: locator('#poll')
   2) [chromium] › tests/e2e/poll.spec.ts:4:1 › recovers ───────
      Error: expected title to be visible
   1 failed
@@ -35,7 +36,9 @@ class CIEvidenceTests(unittest.TestCase):
   25 passed (1m)
 """
         self.assertEqual(parse_test_failures(log), {
-            ("tests/e2e/poll.spec.ts", "fails", "chromium"): ["Error: expected 1 got 2"],
+            ("tests/e2e/poll.spec.ts", "fails", "chromium"): [
+                "Error: expected 1 got 2", "Locator: locator('#poll')",
+            ],
         })
         self.assertIn(("tests/e2e/poll.spec.ts", "recovers", "chromium"),
                       parse_test_failures(log, include_flaky=True))

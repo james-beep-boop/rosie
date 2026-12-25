@@ -85,8 +85,11 @@ After an interruption or timeout, run the command again to resume.
 On a repair, Rosie gives Codex the numbered findings and sends its
 replies, the repair diff, and fresh check results back to Claude.
 Only explicit, evidence-backed resolutions close previous findings.
-Rosie can also spend that one repair turn on a GitHub Actions failure
-with a Vitest or Playwright assertion. The supervisor's GitHub login
+Rosie permits one Claude-requested repair followed by at most one CI
+repair after Claude clears the earlier findings. If CI is the first
+repair, its follow-up review still must clear all findings. CI repair
+supports GitHub Actions failures with a Vitest or Playwright assertion.
+The supervisor's GitHub login
 needs Actions read access for job logs. Rosie checks the matching job and
 test steps on the candidate's exact base commit before handing the
 failure to Codex. If the same test failed on the base, the comparison
@@ -94,13 +97,20 @@ is unavailable, or the logs cannot identify a test failure, the draft
 stays blocked for inspection. After a repair, Claude gets the original
 assertion, the base comparison, Codex's reply, the repair diff, and the
 matching successful CI jobs and steps on the new head. Claude must
-still explicitly verify the finding before the draft becomes ready.
+explicitly verify the CI finding and any earlier review findings again
+before the draft becomes ready.
 State, findings, and bounded check output are under
 `~/.local/state/rosie` by default. If main advances while the PR is a
 draft, Rosie waits for green base CI, integrates main into the candidate,
 and reruns local checks and Claude review. The updated head needs fresh
 CI. A merge conflict, a rewritten main, or an independent push to the PR
 branch stops the run for inspection.
+
+After a CI repair, an operator can push one in-scope commit directly
+on top of the saved draft head. Run `rosie adopt <issue> <full-sha>` to
+record that exact commit, then `rosie run <issue> --watch`. Adoption
+keeps the repair history and requires new local checks, green CI, and
+Claude verification on the updated draft.
 
 The pilot uses a fixed Codex/Claude pair. Verify the pair's headroom
 before starting a live run. Claude reviews the candidate and the isolated

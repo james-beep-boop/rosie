@@ -21,7 +21,7 @@ _PLAYWRIGHT_FILL = re.compile(r"\s+─+$")
 _RETRY = re.compile(r"\s+\(retry #\d+\)$")
 _TEST_STEP = re.compile(r"^test:(?:unit|int|http|e2e)\b", re.IGNORECASE)
 _ASSERTION = re.compile(
-    r"^\s*(?:[\w.]*Error:|Expected(?:\s+(?:pattern|string|value))?:|"
+    r"^\s*(?:[\w.]*Error:|Locator:|Expected(?:\s+(?:pattern|string|value))?:|"
     r"Received(?:\s+(?:string|value))?:|[+-](?:\s|$)|❯\s)"
 )
 _MAX_FAILURES = 6
