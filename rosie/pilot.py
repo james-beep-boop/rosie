@@ -179,28 +179,37 @@ class Pilot:
                 db.close()
 
     def adopt(self, number, sha):
-        """Explicitly adopt one in-scope operator commit after the CI repair."""
+        """Adopt one operator commit after an attempted local or CI repair."""
         if not re.fullmatch(r"[0-9a-f]{40}", sha):
             raise PublicationBlocked("Adoption requires the full commit SHA")
         with self._locked_db() as db:
             state = self._load(db, number)
-            if not state or not state.get("ci_failure") or not state.get("candidate"):
-                raise PublicationBlocked("Adoption requires an existing draft with a completed CI repair turn")
+            old = state.get("candidate")
+            if not old or not (state.get("ci_failure") or state.get("local_failure")):
+                raise PublicationBlocked("Adoption requires a saved candidate after a local or CI repair")
             self._confirm_approval(number, state)
             branch = f"rosie/{number}"
             pr = self.remote.pull_request(branch)
-            if (not pr or pr.number != state.get("pr") or not pr.draft or pr.state != "open"
-                    or pr.base != self.cfg.base or pr.head_sha != sha or self.remote.head(branch) != sha):
-                raise PublicationBlocked("Adoption requires the expected commit on the existing open draft")
-            old = state["candidate"]
+            head = self.remote.head(branch)
+            previous = state.get("previous")
+            if state.get("ci_failure"):
+                if (not pr or pr.number != state.get("pr") or not pr.draft or pr.state != "open"
+                        or pr.base != self.cfg.base or pr.head_sha != sha or head != sha):
+                    raise PublicationBlocked("Adoption requires the expected commit on the existing open draft")
+                fetch_commit(self.cfg, sha)
+                previous = old
+            elif state.get("local_repair_pending") or state.get("pr") or pr or head:
+                raise PublicationBlocked("Local adoption requires an unpublished repair candidate")
             if old == sha:
                 return
-            fetch_commit(self.cfg, sha)
             parent = git(self.cfg.checkout, "show", "-s", "--format=%P", sha).strip()
             if parent != old:
                 raise PublicationBlocked("Adopted commit must extend the saved candidate by one commit")
             guard_scope(self.cfg.checkout, state["base"], allowed_paths(state["spec"]), candidate=sha)
-            self._save(number, candidate=sha, previous=old, verified_sha=None, operator_repair=sha)
+            if not state.get("ci_failure"):
+                self._keep_local_repair_tests(self.cfg.checkout, old, candidate=sha)
+            self._save(number, candidate=sha, previous=previous, verified_sha=None, operator_repair=sha,
+                       coder_recovery_from=state.get("coder_recovery_from") or old)
 
     def _run(self, db, number, *, progress):
         issue = self.remote.issue(number, self.cfg.approver)
@@ -335,12 +344,6 @@ class Pilot:
                             f"Original CI and baseline: {json.dumps(ci_failure)}\n"
                             f"Fresh CI verification: {json.dumps(ci_verification)}"
                         )
-                    if state.get("operator_repair"):
-                        prompt += (
-                            "\n\nAn operator added this commit after Codex's reply. Verify the "
-                            "combined repair on the current head. "
-                            f"Operator commit: {state['operator_repair']}"
-                        )
                     if earlier:
                         prompt += (
                             "\n\nThe earlier Claude repair cleared its findings before the CI "
@@ -353,6 +356,11 @@ class Pilot:
                     prompt += (
                         f"\n\nCodex report (claims to verify):\n{state.get('coder_message') or 'None'}"
                         "\n\nThere are no previous findings to resolve. Return resolutions: []."
+                    )
+                if state.get("operator_repair"):
+                    prompt += (
+                        "\n\nAn operator added a commit after Codex. Verify the repair on the "
+                        f"current head. Operator commit: {state['operator_repair']}"
                     )
                 if progress:
                     progress(f"#{number}: Claude reviewing {sha[:12]}")
@@ -607,8 +615,9 @@ class Pilot:
         self._save(number, candidate=sha, coder_recovery_from=None, local_repair_pending=False)
         return sha
 
-    def _keep_local_repair_tests(self, coder, start):
-        changed = git(coder, "diff", "--cached", "--name-only", "--no-renames", "-z", start, "--")
+    def _keep_local_repair_tests(self, coder, start, *, candidate=None):
+        refs = (start, candidate) if candidate else ("--cached", start)
+        changed = git(coder, "diff", "--name-only", "--no-renames", "-z", *refs, "--")
         for path in changed.split("\0"):
             if path.startswith(self.cfg.test_paths):
                 raise PublicationBlocked(f"Local-check repair changed a test file: {path}")

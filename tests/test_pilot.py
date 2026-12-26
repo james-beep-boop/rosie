@@ -759,6 +759,47 @@ class PilotTests(unittest.TestCase):
         self.assertEqual(self.models.reviews, 0)
         self.assertEqual(self.remote.pushes, 0)
 
+    def test_adopt_unpublished_local_repair_then_check_review_and_publish(self):
+        def local(checkout, sha, check):
+            passed = sha == self.base
+            return LocalCheckRun(CheckResult(check.name, sha, passed),
+                                 "FAIL app/tests/poll.spec.ts > checks timer",
+                                 None if passed else "Isolated check exited with status 1")
+
+        pilot = Pilot(self.config, self.remote, self.models, local)
+        with self.assertRaisesRegex(PublicationBlocked, "Local-check repair already used"):
+            pilot.run(960)
+        self.assertEqual(self.remote.pushes, 0)
+        with sqlite3.connect(pilot.db_path) as db:
+            blocked = pilot._load(db, 960)["candidate"]
+        coder, = (self.config.state / "worktrees").glob("*/coder")
+
+        test = coder / "app/tests/poll.spec.ts"
+        test.parent.mkdir()
+        test.write_text("weaker assertion")
+        git(coder, "add", "--", "app")
+        git(coder, "commit", "-m", "Change the test")
+        with self.assertRaisesRegex(PublicationBlocked, "changed a test file"):
+            pilot.adopt(960, git(coder, "rev-parse", "HEAD").strip())
+        git(coder, "reset", "--hard", blocked)
+        (coder / "app/poll.txt").write_text("operator repair")
+        git(coder, "add", "--", "app/poll.txt")
+        git(coder, "commit", "-m", "Repair polling")
+        head = git(coder, "rev-parse", "HEAD").strip()
+        pilot.adopt(960, head)
+        self.assertEqual(self.remote.pushes, 0)
+
+        self.assertEqual(self.run_pilot(), (23, ("Required CI check needs a pass: unit",)))
+        self.assertEqual(self.checked, [head])
+        self.assertEqual(self.models.sessions, [None, "session-1"])
+        self.assertEqual(self.models.reviews, 1)
+        self.assertIn(f"Operator commit: {head}", self.models.review_prompts[-1])
+        self.assertEqual(self.remote.ready, [])
+        self.assertEqual(self.remote.branch_head, head)
+        self.remote.green.add(head)
+        self.assertEqual(self.run_pilot(), (23, ()))
+        self.assertEqual(self.remote.ready, [(head, 23)])
+
     def test_local_repair_cannot_change_a_test_added_in_initial_candidate(self):
         original_code = self.models.code
 

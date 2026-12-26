@@ -116,6 +116,12 @@ candidate, and runs fresh local checks, Claude review, and CI on the
 updated head. A merge conflict, a rewritten main, or an independent
 push to the PR branch stops the run for inspection.
 
+After an unsuccessful local-check repair on an unpublished candidate, an
+operator can commit an in-scope fix directly on top of the saved candidate
+in the coder worktree. Run `rosie adopt <issue> <full-sha>`, then
+`rosie run <issue> --watch`. Rosie rejects edits to test files in that fix
+and runs the usual checks and review before readiness.
+
 After a CI repair, an operator can push one in-scope commit directly
 on top of the saved draft head. Run `rosie adopt <issue> <full-sha>` to
 record that exact commit, then `rosie run <issue> --watch`. Adoption
