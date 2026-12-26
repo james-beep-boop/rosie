@@ -258,8 +258,6 @@ class Pilot:
                 state = self._load(db, number)
                 if state.get("local_sha") != sha:
                     continue
-            if self.remote.head(self.cfg.base) != base:
-                continue
             self._confirm_approval(number, state)
             pr = publish(candidate, self.remote, journal)
             self._save(number, pr=pr.number)
@@ -373,8 +371,6 @@ class Pilot:
                            next_finding_number=next_number + len(review["new_findings"]),
                            ledger=[*state.get("ledger", []), record])
                 state = self._load(db, number)
-            if self.remote.head(self.cfg.base) != base:
-                continue
             findings = state["review"]["findings"]
             if findings and not state.get("repair_used"):
                 if "id" not in findings[0]:
@@ -428,9 +424,9 @@ class Pilot:
             if ci_blocker:
                 blockers = (*blockers, ci_blocker)
             if not blockers:
+                self._confirm_approval(number, state)
                 if self.remote.head(self.cfg.base) != base:
                     continue
-                self._confirm_approval(number, state)
                 self.remote.mark_ready(candidate, pr.number)
                 self._save(number, verified_sha=sha)
             return pr.number, blockers
@@ -472,7 +468,7 @@ class Pilot:
         )
 
     def _recover_base(self, number, state, paths):
-        """Integrate a green base into a draft candidate without rewriting its history."""
+        """Integrate a green base once any CI on the current draft head settles."""
         base = self.remote.head(self.cfg.base)
         if base == state["base"]:
             return False
@@ -484,6 +480,10 @@ class Pilot:
         previous = self.remote.head(branch)
         if previous not in (sha, state.get("previous")):
             raise PublicationBlocked("Task branch moved independently; inspect before updating its base")
+        if pr is not None and previous == sha:
+            pending, _ = incomplete_ci(self.cfg.ci, sha, self.remote.check_results(sha))
+            if pending:
+                return False
         green_base(self.cfg, self.remote, base)
         checkout = self.cfg.checkout
         try:

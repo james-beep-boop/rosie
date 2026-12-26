@@ -109,11 +109,12 @@ matching successful CI jobs and steps on the new head. Claude must
 explicitly verify the CI finding and any earlier review findings again
 before the draft becomes ready.
 State, findings, and bounded check output are under
-`~/.local/state/rosie` by default. If main advances while the PR is a
-draft, Rosie waits for green base CI, integrates main into the candidate,
-and reruns local checks and Claude review. The updated head needs fresh
-CI. A merge conflict, a rewritten main, or an independent push to the PR
-branch stops the run for inspection.
+`~/.local/state/rosie` by default. If main advances while the current
+draft's checks are pending, Rosie lets those checks finish on that head.
+It then waits for green CI on the latest main, integrates it into the
+candidate, and runs fresh local checks, Claude review, and CI on the
+updated head. A merge conflict, a rewritten main, or an independent
+push to the PR branch stops the run for inspection.
 
 After a CI repair, an operator can push one in-scope commit directly
 on top of the saved draft head. Run `rosie adopt <issue> <full-sha>` to
