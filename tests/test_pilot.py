@@ -201,16 +201,23 @@ class PilotTests(unittest.TestCase):
         self.assertEqual(self.models.sessions, [None, "session-1"])
 
     @patch("rosie.pilot.sleep")
-    def test_watch_follows_moving_base_and_waits_for_the_new_candidate(self, sleep):
+    def test_watch_keeps_draft_ci_running_through_multiple_base_updates(self, sleep):
         self.run_pilot()
         original = self.remote.branch_head
         notices = []
         bases = []
 
         def advance(_):
-            if not bases:
-                bases.append(self.advance_main())
-                self.remote.pending.add(bases[0])
+            if len(bases) < 4:
+                self.assertEqual(self.remote.branch_head, original)
+                self.assertEqual((self.remote.pushes, self.models.reviews), (1, 1))
+                self.assertEqual(self.checked, [original])
+                bases.append(self.advance_main(f"upstream-{len(bases)}.txt"))
+                if len(bases) == 4:
+                    self.remote.pending.add(bases[-1])
+            elif original not in self.remote.green:
+                self.assertEqual(self.remote.branch_head, original)
+                self.assertEqual((self.remote.pushes, self.models.reviews), (1, 1))
                 self.remote.green.add(original)
             elif self.remote.pending:
                 self.assertEqual(self.remote.branch_head, original)
@@ -223,12 +230,14 @@ class PilotTests(unittest.TestCase):
         head = self.remote.branch_head
         self.assertEqual([notice for notice in notices if notice.startswith("Waiting for CI")], [
             f"Waiting for CI on draft PR #23 at {original[:12]} (unit)",
-            f"Waiting for CI on base main@{bases[0][:12]} (unit)",
+            f"Waiting for CI on base main@{bases[-1][:12]} (unit)",
             f"Waiting for CI on draft PR #23 at {head[:12]} (unit)",
         ])
         self.assertEqual(git(self.checkout, "show", "-s", "--format=%P", head).split(),
-                         [original, bases[0]])
+                         [original, bases[-1]])
         self.assertEqual(self.remote.ready, [(head, 23)])
+        self.assertEqual(self.remote.pushes, 2)
+        self.assertEqual(self.checked, [original, head])
         self.assertEqual(self.models.sessions, [None])
         self.assertEqual(self.models.reviews, 2)
 
@@ -458,6 +467,8 @@ class PilotTests(unittest.TestCase):
         self.run_pilot()
         original = self.remote.branch_head
         self.advance_main("app/poll.txt")
+        self.assertEqual(self.run_pilot(), (23, ("Required CI check needs a pass: unit",)))
+        self.remote.green.add(original)
         with self.assertRaisesRegex(PublicationBlocked, "new base conflicts"):
             self.run_pilot()
         self.assertEqual(self.remote.branch_head, original)
@@ -475,6 +486,7 @@ class PilotTests(unittest.TestCase):
 
     def test_repair_after_base_refresh_resumes_coder_session(self):
         self.run_pilot()
+        self.remote.green.add(self.remote.branch_head)
         base = self.advance_main()
         self.models.reviews = 0
         self.models.findings = [POLL_FINDING]
@@ -497,7 +509,7 @@ class PilotTests(unittest.TestCase):
 
         self.models.review = advance_after_first_review
         self.run_pilot()
-        self.assertEqual(self.models.sessions, [None])
+        self.assertEqual(self.models.sessions, [None, "session-1"])
         self.assertEqual(self.models.reviews, 2)
         self.assertIn('"id": "R1"', self.models.review_prompts[1])
         self.assertIn("Two timers each issue a request", self.models.review_prompts[1])
@@ -509,6 +521,7 @@ class PilotTests(unittest.TestCase):
             {"id": "R1", "status": "unverified", "evidence": "No check covers both panels."}
         ]
         self.run_pilot()
+        self.remote.green.add(self.remote.branch_head)
         self.advance_main("app/unrelated-main-change.txt")
         self.run_pilot()
 
@@ -538,6 +551,7 @@ class PilotTests(unittest.TestCase):
 
         self.models.code = add_repair_file
         self.run_pilot()
+        self.remote.green.add(self.remote.branch_head)
         (self.checkout / "app/poll.txt").write_text("turn 2\n")
         git(self.checkout, "add", "app/poll.txt")
         self.advance_main()
@@ -551,6 +565,7 @@ class PilotTests(unittest.TestCase):
 
     def test_base_recovery_reconciles_an_interrupted_push(self):
         self.run_pilot()
+        self.remote.green.add(self.remote.branch_head)
         self.advance_main()
         self.remote.interrupt_after = "push"
         with self.assertRaisesRegex(ConnectionError, "Lost push"):
