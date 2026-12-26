@@ -688,6 +688,84 @@ class PilotTests(unittest.TestCase):
         self.run_pilot()
         self.assertEqual(len(self.models.sessions), 1)
 
+    def test_resumes_saved_candidate_with_one_local_check_repair(self):
+        self.passed = False
+        with self.assertRaises(PublicationBlocked):
+            self.run_pilot()
+        initial = self.checked[0]
+
+        def local(checkout, sha, check):
+            self.checked.append(sha)
+            passed = sha != initial
+            return LocalCheckRun(CheckResult(check.name, sha, passed),
+                                 "FAIL app/tests/poll.spec.ts > checks timer\nExpected: one timer",
+                                 None if passed else "Isolated check exited with status 1")
+
+        pilot = Pilot(self.config, self.remote, self.models, local)
+        notices = []
+        with patch("rosie.pilot.sleep", side_effect=lambda _: self.remote.green.add(self.remote.branch_head)):
+            self.assertEqual(pilot.run(960, watch=True, report=notices.append), (23, ()))
+        head = self.remote.branch_head
+        self.assertEqual(self.checked, [initial, initial, self.base, head])
+        self.assertEqual(git(self.checkout, "rev-parse", f"{head}^").strip(), initial)
+        self.assertEqual(self.models.sessions, [None, "session-1"])
+        self.assertIn("#960: Codex starting local-check repair", notices)
+        self.assertIn("Expected: one timer", self.models.code_prompts[-1])
+        self.assertIn("Expected: one timer", self.models.review_prompts[-1])
+        self.assertEqual(self.remote.pushes, 1)
+        self.assertEqual(self.remote.ready, [(head, 23)])
+
+    def test_local_failure_on_base_stops_before_repair_or_publication(self):
+        def local(checkout, sha, check):
+            self.checked.append(sha)
+            return LocalCheckRun(CheckResult(check.name, sha, False),
+                                 "FAIL app/tests/poll.spec.ts > checks timer",
+                                 "Isolated check exited with status 1")
+
+        pilot = Pilot(self.config, self.remote, self.models, local)
+        with self.assertRaisesRegex(PublicationBlocked, "same check also failed on base"):
+            pilot.run(960)
+        self.assertEqual(self.checked[1:], [self.base])
+        self.assertEqual(len(self.models.sessions), 1)
+        self.assertEqual(self.remote.pushes, 0)
+
+    def test_failed_local_repair_remains_bounded_after_restart(self):
+        def local(checkout, sha, check):
+            passed = sha == self.base
+            return LocalCheckRun(CheckResult(check.name, sha, passed),
+                                 "FAIL app/tests/poll.spec.ts > checks timer",
+                                 None if passed else "Isolated check exited with status 1")
+
+        for _ in range(2):
+            pilot = Pilot(self.config, self.remote, self.models, local)
+            with self.assertRaisesRegex(PublicationBlocked, "Local-check repair already used"):
+                pilot.run(960)
+        self.assertEqual(len(self.models.sessions), 2)
+        self.assertEqual(self.models.reviews, 0)
+        self.assertEqual(self.remote.pushes, 0)
+
+    def test_local_repair_cannot_change_a_test_added_in_initial_candidate(self):
+        original_code = self.models.code
+
+        def code(path, prompt, session, save_session):
+            result = original_code(path, prompt, session, save_session)
+            test = path / "app/tests/poll.spec.ts"
+            test.parent.mkdir(exist_ok=True)
+            test.write_text("weakened\n" if session else "original assertion\n")
+            return result
+
+        def local(checkout, sha, check):
+            passed = sha == self.base
+            return LocalCheckRun(CheckResult(check.name, sha, passed),
+                                 "FAIL app/tests/poll.spec.ts > checks timer",
+                                 None if passed else "Isolated check exited with status 1")
+
+        self.models.code = code
+        pilot = Pilot(self.config, self.remote, self.models, local)
+        with self.assertRaisesRegex(PublicationBlocked, "changed a test file: app/tests/poll.spec.ts"):
+            pilot.run(960)
+        self.assertEqual(self.remote.pushes, 0)
+
     def test_empty_turn_reports_coder_message_and_allows_an_explicit_retry(self):
         original = self.models.code
 

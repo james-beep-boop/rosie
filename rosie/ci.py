@@ -27,6 +27,10 @@ _ASSERTION = re.compile(
 _MAX_FAILURES = 6
 
 
+def strip_terminal_controls(output):
+    return _CONTROL.sub("", _ANSI.sub("", output))
+
+
 def parse_test_failures(log, *, include_flaky=False):
     """Extract terminal failures, with optional retry evidence for the base comparison."""
     results = {}
@@ -34,7 +38,7 @@ def parse_test_failures(log, *, include_flaky=False):
     summary = None
     current = None
     for index, raw in enumerate(log.splitlines()):
-        line = _TIMESTAMP.sub("", _CONTROL.sub("", _ANSI.sub("", raw))).rstrip()
+        line = _TIMESTAMP.sub("", strip_terminal_controls(raw)).rstrip()
         section = _PLAYWRIGHT_SUMMARY.match(line)
         if section:
             summary = section[1]

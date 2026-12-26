@@ -82,6 +82,15 @@ candidate and PR. A failed check or an unresolved
 review finding keeps the PR in draft. Successful readiness prints the
 PR link for human review. Run without `--watch` for a single pass.
 After an interruption or timeout, run the command again to resume.
+If a local check exits with an identifiable test failure, Rosie runs the
+same check on the candidate's exact base in the same sandbox. When the
+base passes, Rosie gives Codex one local-check repair with the failure
+output. This repair preserves all configured test paths, including tests
+added in the initial candidate. Rosie reruns every local check before
+publication and gives Claude the original failure and fresh results.
+An unrecognized failure, failed base check, or second local failure stops
+the run and reports the saved log path. The repair does not use the
+review or CI repair allowance.
 On a repair, Rosie gives Codex the numbered findings and sends its
 replies, the repair diff, and fresh check results back to Claude.
 Only explicit, evidence-backed resolutions close previous findings.
