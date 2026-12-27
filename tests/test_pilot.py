@@ -395,6 +395,27 @@ class PilotTests(unittest.TestCase):
         self.assertEqual(len(self.models.sessions), 3)
         self.assertEqual(self.remote.pushes, 3)
 
+    def test_adoption_after_ci_failure_that_has_no_model_repair(self):
+        self.run_pilot()
+        old = self.remote.branch_head
+        head = self.publish_operator_edit("app/poll.txt")
+        pilot = self.pilot()
+        with self.assertRaisesRegex(PublicationBlocked, "failed required CI check"):
+            pilot.adopt(960, head)
+        self.remote.failed.add(old)
+        pilot.adopt(960, head)
+        pilot.adopt(960, head)
+
+        self.assertEqual(self.run_pilot(), (23, ("Required CI check needs a pass: unit",)))
+        self.assertEqual(self.checked[-1], head)
+        self.assertEqual(self.models.sessions, [None])
+        self.assertEqual(self.models.reviews, 2)
+        self.assertIn(f"Operator commit: {head}", self.models.review_prompts[-1])
+        self.assertEqual(self.remote.ready, [])
+        self.remote.green.add(head)
+        self.assertEqual(self.run_pilot(), (23, ()))
+        self.assertEqual(self.remote.ready, [(head, 23)])
+
     def test_adoption_refuses_an_out_of_scope_edit(self):
         self.prepare_ci_failure_after_claude_repair()
         self.run_pilot()

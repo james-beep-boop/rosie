@@ -122,8 +122,9 @@ in the coder worktree. Run `rosie adopt <issue> <full-sha>`, then
 `rosie run <issue> --watch`. Rosie rejects edits to test files in that fix
 and runs the usual checks and review before readiness.
 
-After a CI repair, an operator can push one in-scope commit directly
-on top of the saved draft head. Run `rosie adopt <issue> <full-sha>` to
+After a CI repair or a required CI failure on a reviewed draft, an
+operator can push one in-scope commit directly on top of the saved draft
+head. Run `rosie adopt <issue> <full-sha>` to
 record that exact commit, then `rosie run <issue> --watch`. Adoption
 keeps the repair history and requires new local checks, green CI, and
 Claude verification on the updated draft.

@@ -185,20 +185,28 @@ class Pilot:
         with self._locked_db() as db:
             state = self._load(db, number)
             old = state.get("candidate")
-            if not old or not (state.get("ci_failure") or state.get("local_failure")):
-                raise PublicationBlocked("Adoption requires a saved candidate after a local or CI repair")
+            if not old:
+                raise PublicationBlocked("Adoption requires a saved candidate")
             self._confirm_approval(number, state)
             branch = f"rosie/{number}"
             pr = self.remote.pull_request(branch)
             head = self.remote.head(branch)
             previous = state.get("previous")
-            if state.get("ci_failure"):
+            if state.get("pr"):
                 if (not pr or pr.number != state.get("pr") or not pr.draft or pr.state != "open"
                         or pr.base != self.cfg.base or pr.head_sha != sha or head != sha):
                     raise PublicationBlocked("Adoption requires the expected commit on the existing open draft")
+                if old == sha and state.get("operator_repair") == sha:
+                    return
+                if not state.get("ci_failure"):
+                    if state.get("review_sha") != old:
+                        raise PublicationBlocked("Draft adoption requires a review of the saved candidate")
+                    _, failed = incomplete_ci(self.cfg.ci, old, self.remote.check_results(old))
+                    if not failed:
+                        raise PublicationBlocked("Draft adoption requires a failed required CI check")
                 fetch_commit(self.cfg, sha)
                 previous = old
-            elif state.get("local_repair_pending") or state.get("pr") or pr or head:
+            elif not state.get("local_failure") or state.get("local_repair_pending") or pr or head:
                 raise PublicationBlocked("Local adoption requires an unpublished repair candidate")
             if old == sha:
                 return
