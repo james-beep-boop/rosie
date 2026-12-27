@@ -13,7 +13,7 @@ from .github import GitHubRemote
 from .pilot import Pilot
 from .preflight import preflight
 from .publication import PublicationBlocked
-from .sandbox import CheckBoundaryError, LocalCheck, run_local_check
+from .sandbox import CheckBoundaryError, Formatter, LocalCheck, run_local_check
 from .vendor import Vendors
 
 
@@ -28,6 +28,7 @@ class Config:
     ci: tuple[str, ...]
     test_paths: tuple[str, ...]
     dependencies: tuple[tuple[Path, str], ...] = ()
+    formatter: Formatter | None = None
 
 
 def load_config(path):
@@ -61,10 +62,21 @@ def load_config(path):
         if (not source.is_dir() or not re.fullmatch(r"(?:[\w-]+/)*node_modules", target)
                 or source.name != "node_modules"):
             raise ValueError("Dependency mounts must map an installed node_modules directory")
+    formatter = None
+    if "formatter" in raw:
+        settings = raw["formatter"]
+        argv = settings["argv"]
+        if not isinstance(argv, list) or not argv or not all(isinstance(arg, str) for arg in argv):
+            raise ValueError("Configure formatter.argv as a nonempty array of strings")
+        try:
+            pattern = re.compile(settings["paths"])
+        except (re.error, TypeError) as exc:
+            raise ValueError(f"Invalid formatter.paths pattern: {exc}") from exc
+        formatter = Formatter(LocalCheck("format", tuple(argv), settings.get("timeout", 120)), pattern)
     config = Config(
         raw["repo"], raw.get("base", "main"), raw["approver"], local(raw["checkout"]),
         local(raw.get("state", "~/.local/state/rosie")), checks, tuple(ci),
-        tuple(raw_test_paths), dependencies,
+        tuple(raw_test_paths), dependencies, formatter,
     )
     vendor = raw["vendor"]
     runner = Vendors(

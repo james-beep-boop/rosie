@@ -16,7 +16,7 @@ from .ci import diagnose_failure, parse_test_failures, strip_terminal_controls, 
 from .handoff import coder_replies, number_findings, reconcile_review
 from .publication import Candidate, PublicationBlocked, PublicationJournal, publish
 from .readiness import CheckResult, ReviewResult, incomplete_ci, readiness_blockers
-from .sandbox import run_local_check
+from .sandbox import run_formatter, run_local_check
 
 
 CI_POLL_SECONDS = 30
@@ -607,6 +607,20 @@ class Pilot:
         guard_scope(coder, state["base"], paths)
         if local_failure:
             self._keep_local_repair_tests(coder, start)
+        if self.cfg.formatter:
+            changed = git(coder, "diff", "--cached", "--diff-filter=AM", "--no-renames",
+                          "--name-only", "-z", start, "--")
+            files = tuple(path for path in changed.split("\0")
+                          if self.cfg.formatter.paths.fullmatch(path))
+            if files:
+                if progress:
+                    progress(f"#{number}: formatting {len(files)} changed file(s)")
+                output, reason = run_formatter(coder, self.cfg.formatter, files,
+                                               dependencies=self.cfg.dependencies)
+                if reason:
+                    raise PublicationBlocked(f"Formatter failed: {reason}\n{strip_terminal_controls(output)}")
+                git(coder, "--literal-pathspecs", "add", "--", *files)
+                guard_scope(coder, state["base"], paths)
         if not git(coder, "diff", "--cached", "--name-only"):
             if local_failure:
                 self._save(number, candidate=start, local_repair_pending=False)

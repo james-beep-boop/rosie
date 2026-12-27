@@ -1,7 +1,9 @@
 """Run local checks in a disposable candidate worktree."""
 
 import os
+import re
 import signal
+import stat
 import subprocess
 import tempfile
 from dataclasses import dataclass
@@ -23,6 +25,12 @@ class LocalCheck:
     def __post_init__(self) -> None:
         if not self.name or not self.argv or not self.argv[0] or self.timeout <= 0:
             raise ValueError("Local check needs a name, command, and positive timeout")
+
+
+@dataclass(frozen=True)
+class Formatter:
+    check: LocalCheck
+    paths: re.Pattern[str]
 
 
 @dataclass(frozen=True)
@@ -52,7 +60,8 @@ def _verify_worktree(worktree: Path, candidate_sha: str) -> None:
 
 
 def _sandbox_command(worktree: Path, scratch: Path, check: LocalCheck,
-                     dependencies: tuple[tuple[Path, str], ...] = ()) -> list[str]:
+                     dependencies: tuple[tuple[Path, str], ...] = (), *,
+                     writable_files: tuple[str, ...] | None = None) -> list[str]:
     command = [
         "bwrap", "--unshare-all", "--unshare-user", "--die-with-parent",
         "--cap-drop", "ALL", "--clearenv", "--proc", "/proc", "--dev", "/dev",
@@ -70,6 +79,11 @@ def _sandbox_command(worktree: Path, scratch: Path, check: LocalCheck,
     ))
     for source, target in dependencies:
         command.extend(("--ro-bind", str(source), f"/work/{target}"))
+    if writable_files is not None:
+        # Set up the dependency mount points before locking down the worktree.
+        command.extend(("--remount-ro", "/work"))
+    for path in writable_files or ():
+        command.extend(("--bind", str(worktree / path), f"/work/{path}"))
     command.extend((
         "--setenv", "PATH", "/usr/local/bin:/usr/bin:/bin",
         "--setenv", "HOME", "/scratch",
@@ -80,11 +94,8 @@ def _sandbox_command(worktree: Path, scratch: Path, check: LocalCheck,
     return command
 
 
-def run_local_check(worktree: Path, candidate_sha: str, check: LocalCheck, *,
-                    dependencies: tuple[tuple[Path, str], ...] = ()) -> LocalCheckRun:
-    """Return evidence only after verifying the candidate before and after the check."""
-    worktree = worktree.resolve(strict=True)
-    _verify_worktree(worktree, candidate_sha)
+def _run_sandbox(worktree, check, dependencies, writable_files=None):
+    """Run a configured command in the shared local-check sandbox."""
     reason = None
     with tempfile.TemporaryDirectory(prefix="rosie-check-") as directory:
         scratch = Path(directory)
@@ -96,8 +107,10 @@ def run_local_check(worktree: Path, candidate_sha: str, check: LocalCheck, *,
         (scratch / "nsswitch.conf").write_text("hosts: files\n", encoding="ascii")
         with tempfile.TemporaryFile() as output:
             try:
+                command = _sandbox_command(worktree, scratch, check, dependencies,
+                                           writable_files=writable_files)
                 with subprocess.Popen(
-                    _sandbox_command(worktree, scratch, check, dependencies), cwd=worktree,
+                    command, cwd=worktree,
                     stdin=subprocess.DEVNULL, stdout=output, stderr=subprocess.STDOUT,
                     start_new_session=True, env={"PATH": "/usr/bin:/bin"},
                 ) as process:
@@ -115,6 +128,30 @@ def run_local_check(worktree: Path, candidate_sha: str, check: LocalCheck, *,
                 reason = f"Could not start isolated check: {exc.strerror}"
             output.seek(max(0, output.tell() - 65536))
             tail = output.read(65536).decode(errors="replace")
+    return tail, reason
+
+
+def run_formatter(worktree, formatter, files, *, dependencies=()):
+    """Allow writes to the selected regular files only, leaving Git metadata hidden."""
+    worktree = worktree.resolve(strict=True)
+    for name in files:
+        path = worktree / name
+        if not path.is_relative_to(worktree) or path.resolve() != path:
+            raise CheckBoundaryError(f"Formatter target leaves its worktree or uses a symlink: {name}")
+        info = path.stat()
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+            raise CheckBoundaryError(f"Formatter requires a regular file with one link: {name}")
+    check = formatter.check
+    command = LocalCheck(check.name, (*check.argv, *(f"/work/{name}" for name in files)), check.timeout)
+    return _run_sandbox(worktree, command, dependencies, writable_files=files)
+
+
+def run_local_check(worktree: Path, candidate_sha: str, check: LocalCheck, *,
+                    dependencies: tuple[tuple[Path, str], ...] = ()) -> LocalCheckRun:
+    """Return evidence only after verifying the candidate before and after the check."""
+    worktree = worktree.resolve(strict=True)
+    _verify_worktree(worktree, candidate_sha)
+    tail, reason = _run_sandbox(worktree, check, dependencies)
     try:
         _verify_worktree(worktree, candidate_sha)
     except CheckBoundaryError as exc:

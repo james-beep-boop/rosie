@@ -35,6 +35,10 @@ claude = "/usr/local/bin/claude"
 codex_home = "~/.config/rosie/codex"
 claude_home = "~/.config/rosie/claude"
 
+[formatter]
+argv = ["node", "/work/app/node_modules/prettier/bin/prettier.cjs", "--write", "--"]
+paths = 'app/(src/.+\.(ts|tsx|css|scss)|tests/.+\.(ts|tsx)|scripts/.+\.(ts|mjs)|[^/]+\.(ts|mts|mjs))'
+
 [[checks]]
 name = "unit"
 argv = ["/bin/sh", "-ec", '''
@@ -58,7 +62,12 @@ check worktree. The Vitest runner loads the config without creating
 The unit command exposes Lesson3's vendored Carlito fonts and uses the
 sandbox's disk-backed scratch directory for upload and cache tests.
 Docker-based integration checks run through Lesson3's GitHub gate. The
-check sandbox has no Docker socket or network.
+check sandbox has no Docker socket or network. The optional formatter uses
+Prettier from the lockfile-installed dependencies. After each successful
+Codex turn, including repairs, Rosie checks the approved scope and runs the
+formatter on additions and modifications from that turn that match
+`formatter.paths`. Only those files are writable to the formatter. Local
+checks, review, and CI see the formatted commit.
 
 Before approving the pilot issue, run `rosie preflight` (or
 `python3 -m rosie preflight` from this checkout). It checks the current
