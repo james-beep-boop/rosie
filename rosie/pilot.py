@@ -10,9 +10,9 @@ import subprocess
 from contextlib import contextmanager
 from dataclasses import asdict
 from pathlib import Path
-from time import monotonic, sleep
+from time import monotonic, sleep, time
 
-from .ci import diagnose_failure, parse_test_failures, strip_terminal_controls, verify_jobs
+from .ci import diagnose_failure, failed_attempt, parse_test_failures, strip_terminal_controls, verify_jobs
 from .github import ApprovalRequired, GitHubUnavailable
 from .handoff import coder_replies, number_findings, reconcile_review
 from .publication import Candidate, PublicationBlocked, PublicationJournal, publish
@@ -23,6 +23,9 @@ from .sandbox import run_local_check
 CI_POLL_SECONDS = 30
 CI_NOTICE_SECONDS = 5 * 60
 CI_WATCH_SECONDS = 90 * 60
+CI_RETRY_START_SECONDS = 5 * 60
+SCOPE_BLOCK = "Candidate changes a path outside Allowed paths:"
+PATH_LINE = re.compile(r"(?im)^Allowed paths:[ \t]*(.+)$")
 
 
 class CIWaiting(PublicationBlocked):
@@ -40,6 +43,10 @@ class DependenciesWaiting(PublicationBlocked):
 class PilotBusy(PublicationBlocked):
     """Another process holds the pilot's state lock."""
 
+class ScopeWaiting(PublicationBlocked):
+    """An out-of-scope candidate is waiting for an approved widening."""
+
+
 
 def git(path, *args):
     """Run Git with hooks and filesystem monitors disabled."""
@@ -52,7 +59,7 @@ def git(path, *args):
 
 def allowed_paths(body):
     """Read and validate the pilot issue's explicit change scope."""
-    lines = re.findall(r"(?im)^Allowed paths:[ \t]*(.+)$", body)
+    lines = PATH_LINE.findall(body)
     if len(lines) != 1:
         raise PublicationBlocked("Issue must contain one Allowed paths line")
     paths = tuple(part.strip().strip("`").rstrip("/") for part in lines[0].split(","))
@@ -63,13 +70,29 @@ def allowed_paths(body):
     return paths
 
 
+def approved_widening(state, issue, spec, paths):
+    """Accept only a scope-only edit followed by a fresh approval."""
+    if (state["title"] != issue["title"]
+            or PATH_LINE.sub("", state["spec"]) != PATH_LINE.sub("", spec)):
+        return False
+    approval = issue.get("_approval") or {}
+    if (approval.get("id", 0) <= (state.get("approval_id") or 0)
+            or not approval.get("at") or not issue.get("updated_at")
+            or issue["updated_at"] > approval["at"]):
+        return False
+    old_paths = allowed_paths(state["spec"])
+    return set(old_paths) != set(paths) and all(
+        any(old == new or old.startswith(new + "/") for new in paths) for old in old_paths
+    )
+
+
 def guard_scope(checkout, base, paths, *, candidate=None):
     """Reject a staged or committed path outside the approved issue scope."""
     refs = (base, candidate) if candidate else ("--cached", base)
     files = git(checkout, "diff", "--name-only", "--no-renames", "-z", *refs, "--")
     for changed in files.rstrip("\0").split("\0"):
         if changed and not any(changed == path or changed.startswith(path + "/") for path in paths):
-            raise PublicationBlocked(f"Candidate changes a path outside Allowed paths: {changed}")
+            raise PublicationBlocked(f"{SCOPE_BLOCK} {changed}")
 
 
 def worktree(repo, path, sha):
@@ -196,10 +219,13 @@ class Pilot:
             # creation order for issues at the same priority.
             for number in sorted(issues, key=lambda number: "spec" not in states[number]):
                 state = states[number]
-                if state.get("verified_sha") or state.get("queue_block"):
+                blocked = state.get("queue_block") or ""
+                if state.get("verified_sha") or (blocked and not blocked.startswith(SCOPE_BLOCK)):
                     continue
                 try:
-                    pr, blockers = self._run(db, number, progress=report)
+                    pr, blockers = self._run(db, number, progress=report, from_queue=True)
+                except ScopeWaiting:
+                    continue
                 except (ApprovalRequired, DependenciesWaiting) as exc:
                     report(f"#{number}: {exc}")
                     continue
@@ -262,7 +288,7 @@ class Pilot:
             guard_scope(self.cfg.checkout, state["base"], allowed_paths(state["spec"]), candidate=sha)
             self._save(number, candidate=sha, previous=old, verified_sha=None, operator_repair=sha)
 
-    def _run(self, db, number, *, progress):
+    def _run(self, db, number, *, progress, from_queue=False):
         issue = self.remote.issue(number, self.cfg.approver)
         dependencies = self.remote.incomplete_dependencies(number)
         if dependencies:
@@ -270,6 +296,9 @@ class Pilot:
         spec = issue.get("body") or ""
         paths = allowed_paths(spec)
         state = self._load(db, number)
+        if (from_queue and (state.get("queue_block") or "").startswith(SCOPE_BLOCK)
+                and state["spec"] == spec and state["title"] == issue["title"]):
+            raise ScopeWaiting
         key = hashlib.sha256(self.cfg.repo.encode()).hexdigest()[:12]
         folder = self.cfg.state / "worktrees" / f"{key}-{number}"
         folder.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -277,10 +306,16 @@ class Pilot:
         if "spec" not in state:
             current_base = self.remote.head(self.cfg.base)
             green_base(self.cfg, self.remote, current_base)
-            self._save(number, base=current_base, spec=spec, title=issue["title"])
+            self._save(number, base=current_base, spec=spec, title=issue["title"],
+                       approval_id=issue.get("_approval", {}).get("id"))
             state = self._load(db, number)
         if (state["spec"], state["title"]) != (spec, issue["title"]):
-            raise PublicationBlocked("The issue changed after this task started")
+            if not approved_widening(state, issue, spec, paths):
+                if (state.get("queue_block") or "").startswith(SCOPE_BLOCK):
+                    raise ScopeWaiting("Reapply your approval after widening Allowed paths.")
+                raise PublicationBlocked("The issue changed after this task started")
+            self._save(number, spec=spec, approval_id=issue["_approval"]["id"], queue_block=None)
+            state = self._load(db, number)
         feedback = state.get("feedback", [])
         if feedback and "id" not in feedback[0]:
             self._save(number, feedback=number_findings(feedback),
@@ -326,6 +361,14 @@ class Pilot:
                 ci_verification = None
                 if ci_failure:
                     waiting, failed = incomplete_ci(self.cfg.ci, sha, self.remote.check_results(sha))
+                    if pr.draft and failed and not waiting:
+                        try:
+                            self._retry_ci(number, state, candidate, failed)
+                        except (CIWaiting, GitHubUnavailable):
+                            raise
+                        except PublicationBlocked:
+                            # The earlier repair cannot be verified until these checks pass.
+                            pass
                     if progress and waiting and not failed:
                         raise CIWaiting(f"Waiting for CI on draft PR #{pr.number} at {sha[:12]} "
                                         f"({', '.join(waiting)})")
@@ -360,7 +403,8 @@ class Pilot:
                     )
                 earlier = state.get("earlier_review_repair") or {}
                 related = {finding["id"]: finding for finding in
-                           (*earlier.get("findings", ()), *state.get("feedback", ()))}
+                           (*state.get("carried_findings", ()), *earlier.get("findings", ()),
+                            *state.get("feedback", ()))}
                 prior = state.get("feedback_sha") or state.get("review_sha")
                 next_number = state.get("next_finding_number", 1)
                 # Advancing main can invalidate a review before a repair starts.
@@ -420,7 +464,7 @@ class Pilot:
                 if git(reviewed, "status", "--porcelain", "--untracked-files=no"):
                     raise PublicationBlocked("Reviewer changed tracked files")
                 if self._existing_tests_changed(reviewed, base, sha) and not review["test_changes_approved"]:
-                    raise PublicationBlocked("Claude did not approve changes to existing tests")
+                    review["test_changes_refused"] = True
                 record = {"sha": sha, "repair_of": prior if pending else None,
                           "previous_findings": pending, "coder_replies": replies, **review}
                 if local_failure:
@@ -432,11 +476,18 @@ class Pilot:
                            ledger=[*state.get("ledger", []), record])
                 state = self._load(db, number)
             findings = state["review"]["findings"]
-            if findings and not state.get("repair_used"):
+            if state["review"].get("test_changes_refused"):
+                return pr.number, ("Claude did not approve changes to existing tests",)
+            repairs = state.get("review_repairs", int(bool(
+                state.get("repair_used") and (not ci_failure or state.get("earlier_review_repair"))
+            )))
+            all_findings_new = findings == state["review"].get("new_findings")
+            if findings and repairs < 2 and (all_findings_new or (not repairs and not ci_failure)):
                 if "id" not in findings[0]:
                     findings = number_findings(findings)
                 self._save(number, previous=sha, candidate=None, turn_completed=False,
-                           repair_used=True, feedback=findings, feedback_sha=sha,
+                           repair_used=True, review_repairs=repairs + 1, feedback=findings, feedback_sha=sha,
+                           carried_findings=(state.get("ledger") or [{}])[-1].get("previous_findings", []),
                            repair_replies=[], next_finding_number=state.get(
                                "next_finding_number", len(findings) + 1))
                 state = self._load(db, number)
@@ -450,8 +501,9 @@ class Pilot:
             ci_blocker = None
             if failed and not pending and not findings and not ci_failure and pr.draft:
                 try:
+                    self._retry_ci(number, state, candidate, failed)
                     diagnostic = diagnose_failure(self.remote, candidate, base, failed)
-                except GitHubUnavailable:
+                except (CIWaiting, GitHubUnavailable):
                     raise
                 except PublicationBlocked as exc:
                     ci_blocker = str(exc)
@@ -492,6 +544,31 @@ class Pilot:
                 self.remote.mark_ready(candidate, pr.number)
                 self._save(number, verified_sha=sha)
             return pr.number, blockers
+
+    def _retry_ci(self, number, state, candidate, failed):
+        """Give Actions one chance to recover before starting a coding repair."""
+        retry = state.get("ci_retry") or {}
+        if retry.get("sha") == candidate.sha:
+            runs = self.remote.workflow_runs(candidate.sha, candidate.branch, "pull_request")
+            run = runs.get(retry["workflow"])
+            if not run or run["id"] < retry["run"] or (
+                run["id"] == retry["run"] and run["run_attempt"] <= retry["attempt"]
+            ):
+                if time() - retry["requested_at"] >= CI_RETRY_START_SECONDS:
+                    raise PublicationBlocked(f"GitHub did not confirm the CI rerun: {retry['url']}")
+                raise CIWaiting(f"Waiting for GitHub to start the CI rerun: {retry['url']}")
+            if run["status"] != "completed":
+                raise CIWaiting(f"Waiting for the CI rerun to finish: {retry['url']}")
+            return
+        run, _ = failed_attempt(self.remote, candidate, failed)
+        if run["run_attempt"] > 1:
+            return
+        self._confirm_approval(number, state)
+        self._save(number, ci_retry={"sha": candidate.sha, "workflow": run["workflow_id"],
+                                    "run": run["id"], "attempt": run["run_attempt"],
+                                    "url": run["html_url"], "requested_at": time()})
+        self.remote.rerun_failed_jobs(run["id"])
+        raise CIWaiting(f"Requested a rerun of the failed CI jobs: {run['html_url']}")
 
     def _handle_local_failure(self, number, state, folder, check, run, progress):
         sha, base = state["candidate"], state["base"]
@@ -573,7 +650,7 @@ class Pilot:
     def _confirm_approval(self, number, state):
         issue = self.remote.issue(number, self.cfg.approver)
         if (issue.get("body") or "", issue["title"]) != (state["spec"], state["title"]):
-            raise PublicationBlocked("The approved issue changed during the run")
+            raise ApprovalRequired("The approved issue changed during the run")
 
     def _code(self, number, state, coder, paths, progress):
         local_failure = state["local_failure"] if state.get("local_repair_pending") else None

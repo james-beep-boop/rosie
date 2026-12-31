@@ -94,9 +94,12 @@ review or CI repair allowance.
 On a repair, Rosie gives Codex the numbered findings and sends its
 replies, the repair diff, and fresh check results back to Claude.
 Only explicit, evidence-backed resolutions close previous findings.
-Rosie permits one Claude-requested repair followed by at most one CI
-repair after Claude clears the earlier findings. If CI is the first
-repair, its follow-up review still must clear all findings. CI repair
+Rosie allows one review repair and a second when the reviewer verifies
+the previous findings and reports a new P0/P1. A refusal to approve an
+existing test edit is saved with the reviewed commit.
+Rosie asks GitHub to rerun failed jobs once on the same commit before
+spending its one CI repair. If CI is the first repair, its
+follow-up review still must clear all findings. CI repair
 supports GitHub Actions failures with a Vitest or Playwright assertion.
 The supervisor's GitHub login
 needs Actions read access for job logs. Rosie checks the matching job and
@@ -158,6 +161,9 @@ from the saved candidate on a later tick. Unmet issue dependencies are
 checked again on later ticks. A task that needs intervention is parked
 so the queue can keep moving. When the cause is resolved, use
 `rosie run <issue> --watch` to resume it. A ready PR waits for human review.
+If an edit exceeded `Allowed paths:` and belongs in the same task, update
+that line and reapply `approved`. The timer can then verify and publish
+the saved work.
 
 The timer still uses the one configured Codex/Claude pair. Until Rosie
 shares Agentd's allocator, use dedicated profiles for the pilot or keep

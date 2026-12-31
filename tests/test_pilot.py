@@ -26,15 +26,20 @@ class GitHub(FakeGitHub):
         self.ready = []
         self.blocked = []
         self.approved = True
+        self.spec = "Add timer coverage.\nAllowed paths: app/"
+        self.edited_at = "2026-12-30T00:00:00Z"
+        self.approval = {"id": 1, "at": self.edited_at}
         self.queued = [960]
         self.runs = {}
         self.jobs = {}
         self.logs = {}
+        self.reruns = []
 
     def issue(self, number, approver):
         if not self.approved:
             raise PublicationBlocked("Approval withdrawn")
-        return {"title": "Adjust polling", "body": "Add timer coverage.\nAllowed paths: app/"}
+        return {"title": "Adjust polling", "body": self.spec,
+                "updated_at": self.edited_at, "_approval": self.approval}
 
     def queued_issues(self):
         return self.queued
@@ -63,12 +68,15 @@ class GitHub(FakeGitHub):
     def job_log(self, job_id):
         return self.logs[job_id]
 
-    def record_ci(self, sha, *, event="pull_request", conclusion="success", log=""):
+    def rerun_failed_jobs(self, run_id):
+        self.reruns.append(run_id)
+
+    def record_ci(self, sha, *, event="pull_request", conclusion="success", log="", attempt=2):
         run_id = len(self.runs) + 1
         branch = "main" if event == "push" else "rosie/960"
         url = f"https://github.com/owner/repo/actions/runs/{run_id}"
         self.runs[sha, branch, event] = {17: {
-            "id": run_id, "workflow_id": 17, "status": "completed", "run_attempt": 1,
+            "id": run_id, "workflow_id": 17, "status": "completed", "run_attempt": attempt,
             "html_url": url,
         }}
         self.jobs[run_id] = [{"id": run_id * 10, "name": "unit", "conclusion": conclusion,
@@ -223,6 +231,35 @@ class PilotTests(unittest.TestCase):
         self.pilot().run_next(report=notices.append)
         self.assertEqual(self.models.sessions, [None])
 
+    def test_reapproved_scope_widening_resumes_the_parked_candidate(self):
+        self.models.target = "outside.txt"
+        notices = []
+        self.pilot().run_next(report=notices.append)
+        self.assertIn("outside Allowed paths: outside.txt", notices[-1])
+        self.assertEqual(self.remote.pushes, 0)
+        self.remote.spec += ", outside.txt"
+        self.remote.edited_at = "2026-12-30T00:01:00Z"
+        self.pilot().run_next(report=notices.append)
+        self.assertEqual(self.remote.pushes, 0)
+        self.remote.approval = {"id": 2, "at": self.remote.edited_at}
+        self.pilot().run_next(report=notices.append)
+        self.assertEqual(self.remote.pushes, 1)
+        self.assertEqual(self.models.sessions, [None])
+        head = self.remote.branch_head
+        self.assertEqual(git(self.checkout, "show", f"{head}:outside.txt"), "turn 1\n")
+        self.remote.green.add(head)
+        self.pilot().run_next(report=notices.append)
+        self.assertEqual(self.remote.ready, [(head, 23)])
+
+    def test_reapproval_does_not_turn_a_scope_widening_into_a_different_task(self):
+        self.models.target = "outside.txt"
+        self.pilot().run_next(report=lambda _: None)
+        self.remote.spec = "Change the goal.\nAllowed paths: app/, outside.txt"
+        self.remote.edited_at = "2026-12-30T00:01:00Z"
+        self.remote.approval = {"id": 2, "at": self.remote.edited_at}
+        self.pilot().run_next(report=lambda _: None)
+        self.assertEqual(self.remote.pushes, 0)
+
     def test_tick_does_not_admit_an_issue_while_a_manual_run_has_the_lock(self):
         with (self.pilot()._locked_db(), patch.object(self.remote, "queued_issues") as queue,
               patch("rosie.cli.load_config", return_value=(self.config, self.models)),
@@ -331,6 +368,22 @@ class PilotTests(unittest.TestCase):
         self.remote.record_ci(original, conclusion="failure", log=CI_LOG)
         self.remote.record_ci(self.base, event="push", log=base_log)
         return original
+
+    def test_tick_reruns_failed_ci_once_without_spending_a_repair_when_it_passes(self):
+        self.run_pilot()
+        original = self.remote.branch_head
+        self.remote.record_ci(original, conclusion="failure", log=CI_LOG, attempt=1)
+        notices = []
+        self.pilot().run_next(report=notices.append)
+        self.pilot().run_next(report=notices.append)
+        self.assertEqual(self.remote.reruns, [1])
+        self.assertIn("Waiting for GitHub to start the CI rerun", notices[-1])
+        self.remote.failed.remove(original)
+        self.remote.record_ci(original)
+        self.pilot().run_next(report=notices.append)
+        self.assertEqual(self.remote.ready, [(original, 23)])
+        self.assertEqual(self.models.sessions, [None])
+        self.assertEqual(self.models.reviews, 1)
 
     def test_ci_handoff_waits_for_fresh_ci_and_then_gives_claude_all_evidence(self):
         original = self.prepare_ci_failure()
@@ -714,6 +767,42 @@ class PilotTests(unittest.TestCase):
         self.assertTrue(self.remote.pr.draft)
         self.assertEqual(self.remote.ready, [])
         self.assertEqual((len(self.models.sessions), self.models.reviews), (2, 2))
+
+    def test_new_finding_gets_one_more_repair_and_preserves_the_original(self):
+        self.models.findings = [POLL_FINDING]
+        self.models.followup_findings = [dict(POLL_FINDING, scenario="Polling never restarts")]
+        model_review = self.models.review
+
+        def review(path, prompt):
+            if '"id": "R2"' in prompt:
+                self.models.followup_findings = []
+                self.models.resolutions.append(
+                    {"id": "R2", "status": "resolved", "evidence": "It restarts."}
+                )
+            return model_review(path, prompt)
+
+        with patch.object(self.models, "review", side_effect=review):
+            self.run_pilot()
+        self.assertEqual(self.models.sessions, [None, "session-1", "session-1"])
+        self.assertIn('"id": "R1"', self.models.review_prompts[-1])
+        self.assertIn('"id": "R2"', self.models.review_prompts[-1])
+        self.remote.green.add(self.remote.branch_head)
+        self.assertEqual(self.run_pilot(), (23, ()))
+
+    def test_refusal_of_an_existing_test_edit_is_saved_on_the_reviewed_sha(self):
+        self.config = replace(self.config, test_paths=("app/",))
+        model_review = self.models.review
+
+        def review(path, prompt):
+            return dict(model_review(path, prompt), test_changes_approved=False)
+
+        with patch.object(self.models, "review", side_effect=review):
+            for _ in range(2):
+                self.assertEqual(self.run_pilot(), (23, (
+                    "Claude did not approve changes to existing tests",
+                )))
+        self.assertEqual(self.models.reviews, 1)
+        self.assertEqual(self.remote.ready, [])
 
     def test_omitted_resolution_does_not_close_the_original_finding(self):
         self.models.findings = [POLL_FINDING]

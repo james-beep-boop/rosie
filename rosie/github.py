@@ -141,7 +141,22 @@ class GitHubRemote:
                 or (last.get("actor") or {}).get("login", "").casefold() != approver.casefold()
                 or last.get("performed_via_github_app")):
             raise ApprovalRequired("The current approved label must come from the configured owner")
+        issue["_approval"] = {"id": last["id"], "at": last.get("created_at")}
         return issue
+
+    def rerun_failed_jobs(self, run_id: int) -> None:
+        """Ask Actions to rerun failed jobs and their dependents once."""
+        try:
+            self._run("gh", "api", "--hostname", "github.com",
+                      f"repos/{self.repo}/actions/runs/{int(run_id)}/rerun-failed-jobs",
+                      "--method", "POST")
+        except subprocess.TimeoutExpired as exc:
+            raise GitHubUnavailable("GitHub did not acknowledge the CI rerun yet") from exc
+        except subprocess.CalledProcessError as exc:
+            if _TRANSIENT_READ.search(exc.stderr or ""):
+                raise GitHubUnavailable("GitHub did not acknowledge the CI rerun yet") from exc
+            detail = re.sub(r"https?://\S+", "[URL]", exc.stderr or "").strip()[:300]
+            raise PublicationBlocked(f"Could not request a CI rerun: {detail}") from exc
 
     def incomplete_dependencies(self, number: int) -> list[int]:
         """Find GitHub dependencies that have not been closed as completed."""

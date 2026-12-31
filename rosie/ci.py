@@ -89,8 +89,8 @@ def _passed_steps(job, required):
     return bool(required) and steps.issuperset(required)
 
 
-def diagnose_failure(remote, candidate, base_sha, checks):
-    """Return original and baseline evidence, or explain why a repair would be speculation."""
+def failed_attempt(remote, candidate, checks):
+    """Find the completed Actions attempt containing all failed required checks."""
     matches = []
     for run in remote.workflow_runs(candidate.sha, candidate.branch, "pull_request").values():
         jobs = _jobs(remote, run)
@@ -98,7 +98,12 @@ def diagnose_failure(remote, candidate, base_sha, checks):
             matches.append((run, jobs))
     if len(matches) != 1:
         raise PublicationBlocked("Could not identify one completed Actions attempt for the failed draft checks")
-    run, jobs = matches[0]
+    return matches[0]
+
+
+def diagnose_failure(remote, candidate, base_sha, checks):
+    """Return original and baseline evidence, or explain why a repair would be speculation."""
+    run, jobs = failed_attempt(remote, candidate, checks)
     if run.get("conclusion") in ("cancelled", "timed_out") or any(
         job["conclusion"] in ("cancelled", "timed_out") for job in jobs.values()
     ):

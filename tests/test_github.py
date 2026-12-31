@@ -51,7 +51,14 @@ class GitHubRemoteTests(unittest.TestCase):
         api.side_effect = [issue, [[owner_label, app_label]], issue, [[owner_label]]]
         with self.assertRaises(ApprovalRequired):
             self.remote.issue(7, "owner")
-        self.assertEqual(self.remote.issue(7, "owner"), issue)
+        self.assertEqual(self.remote.issue(7, "owner")["_approval"]["id"], 1)
+
+    @patch.object(GitHubRemote, "_run")
+    def test_reruns_only_failed_actions_jobs(self, run):
+        self.remote.rerun_failed_jobs(123)
+        run.assert_called_once_with("gh", "api", "--hostname", "github.com",
+                                    "repos/owner/repo/actions/runs/123/rerun-failed-jobs",
+                                    "--method", "POST")
 
     @patch("rosie.github.subprocess.run")
     def test_branch_lookup_ignores_prefix_matches(self, run):
