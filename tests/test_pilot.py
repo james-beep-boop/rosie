@@ -395,6 +395,27 @@ class PilotTests(unittest.TestCase):
         self.assertEqual(len(self.models.sessions), 3)
         self.assertEqual(self.remote.pushes, 3)
 
+    def test_adoption_after_ci_failure_that_has_no_model_repair(self):
+        self.run_pilot()
+        old = self.remote.branch_head
+        head = self.publish_operator_edit("app/poll.txt")
+        pilot = self.pilot()
+        with self.assertRaisesRegex(PublicationBlocked, "failed required CI check"):
+            pilot.adopt(960, head)
+        self.remote.failed.add(old)
+        pilot.adopt(960, head)
+        pilot.adopt(960, head)
+
+        self.assertEqual(self.run_pilot(), (23, ("Required CI check needs a pass: unit",)))
+        self.assertEqual(self.checked[-1], head)
+        self.assertEqual(self.models.sessions, [None])
+        self.assertEqual(self.models.reviews, 2)
+        self.assertIn(f"Operator commit: {head}", self.models.review_prompts[-1])
+        self.assertEqual(self.remote.ready, [])
+        self.remote.green.add(head)
+        self.assertEqual(self.run_pilot(), (23, ()))
+        self.assertEqual(self.remote.ready, [(head, 23)])
+
     def test_adoption_refuses_an_out_of_scope_edit(self):
         self.prepare_ci_failure_after_claude_repair()
         self.run_pilot()
@@ -758,6 +779,47 @@ class PilotTests(unittest.TestCase):
         self.assertEqual(len(self.models.sessions), 2)
         self.assertEqual(self.models.reviews, 0)
         self.assertEqual(self.remote.pushes, 0)
+
+    def test_adopt_unpublished_local_repair_then_check_review_and_publish(self):
+        def local(checkout, sha, check):
+            passed = sha == self.base
+            return LocalCheckRun(CheckResult(check.name, sha, passed),
+                                 "FAIL app/tests/poll.spec.ts > checks timer",
+                                 None if passed else "Isolated check exited with status 1")
+
+        pilot = Pilot(self.config, self.remote, self.models, local)
+        with self.assertRaisesRegex(PublicationBlocked, "Local-check repair already used"):
+            pilot.run(960)
+        self.assertEqual(self.remote.pushes, 0)
+        with sqlite3.connect(pilot.db_path) as db:
+            blocked = pilot._load(db, 960)["candidate"]
+        coder, = (self.config.state / "worktrees").glob("*/coder")
+
+        test = coder / "app/tests/poll.spec.ts"
+        test.parent.mkdir()
+        test.write_text("weaker assertion")
+        git(coder, "add", "--", "app")
+        git(coder, "commit", "-m", "Change the test")
+        with self.assertRaisesRegex(PublicationBlocked, "changed a test file"):
+            pilot.adopt(960, git(coder, "rev-parse", "HEAD").strip())
+        git(coder, "reset", "--hard", blocked)
+        (coder / "app/poll.txt").write_text("operator repair")
+        git(coder, "add", "--", "app/poll.txt")
+        git(coder, "commit", "-m", "Repair polling")
+        head = git(coder, "rev-parse", "HEAD").strip()
+        pilot.adopt(960, head)
+        self.assertEqual(self.remote.pushes, 0)
+
+        self.assertEqual(self.run_pilot(), (23, ("Required CI check needs a pass: unit",)))
+        self.assertEqual(self.checked, [head])
+        self.assertEqual(self.models.sessions, [None, "session-1"])
+        self.assertEqual(self.models.reviews, 1)
+        self.assertIn(f"Operator commit: {head}", self.models.review_prompts[-1])
+        self.assertEqual(self.remote.ready, [])
+        self.assertEqual(self.remote.branch_head, head)
+        self.remote.green.add(head)
+        self.assertEqual(self.run_pilot(), (23, ()))
+        self.assertEqual(self.remote.ready, [(head, 23)])
 
     def test_local_repair_cannot_change_a_test_added_in_initial_candidate(self):
         original_code = self.models.code

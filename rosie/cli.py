@@ -83,7 +83,7 @@ def main(argv=None):
     run = sub.add_parser("run", help="run or resume one approved pilot issue")
     run.add_argument("issue", type=int)
     run.add_argument("--watch", action="store_true", help="wait up to 90 minutes for pending CI")
-    adopt = sub.add_parser("adopt", help="record one operator commit on an existing CI repair draft")
+    adopt = sub.add_parser("adopt", help="record one operator commit after a local or CI repair")
     adopt.add_argument("issue", type=int)
     adopt.add_argument("sha")
     args = parser.parse_args(argv)
