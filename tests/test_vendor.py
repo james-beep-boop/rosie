@@ -23,6 +23,20 @@ class VendorTests(unittest.TestCase):
                                         "Claude CLI exited with status 1: Subscription limit reached"):
                 runner.review(root, "Review the candidate.")
 
+    def test_codex_reports_failed_turn_instead_of_stderr_warning(self):
+        root = Path(self.enterContext(TemporaryDirectory()))
+        for directory in ("codex-home", "claude-home"):
+            (root / directory).mkdir()
+        runner = Vendors(Path("/bin/true"), Path("/bin/true"), root / "codex-home",
+                         root / "claude-home", 5)
+        event = json.dumps({"type": "turn.failed", "error": {"message": "Subscription limit reached"}})
+        for status in (0, 1):
+            program = f"print({event!r}); print('Generic warning', file=__import__('sys').stderr); raise SystemExit({status})"
+            with self.subTest(status=status), patch.object(
+                    runner, "_command", return_value=[sys.executable, "-c", program]):
+                with self.assertRaisesRegex(RuntimeError, r"Codex CLI .*: Subscription limit reached"):
+                    runner.code(root, "Implement the issue.", None, lambda _: None)
+
     def test_codex_helpers_remain_next_to_the_sandboxed_binary(self):
         with TemporaryDirectory() as temp:
             root = Path(temp)
@@ -40,6 +54,14 @@ class VendorTests(unittest.TestCase):
             self.assertEqual(args[-3:], ["--", "/model-bin/codex", "--help"])
             self.assertNotIn(str(root / "bin"), args)
             self.assertNotIn(str(root / "bin/private"), args)
+            marker_at = args.index("/workspace/.git")
+            self.assertEqual(args[marker_at - 2:marker_at], ["--ro-bind", str(root / "scratch/git-mask")])
+            self.assertEqual((root / "scratch/git-mask").read_text(), "gitdir: /rosie-git\n")
+            git_dir_at = args.index("/rosie-git")
+            self.assertEqual(args[git_dir_at - 2:git_dir_at], ["--ro-bind", str(root / "scratch/git-dir")])
+            self.assertEqual(list((root / "scratch/git-dir").iterdir()), [])
+            tmp_at = args.index("/tmp")
+            self.assertEqual(args[tmp_at - 2:tmp_at], ["--bind", str(root / "scratch/tmp")])
             claude = runner._command(runner.claude, runner.claude_home, "CLAUDE_CONFIG_DIR",
                                      root, root / "scratch", ("--help",))
             self.assertNotIn("/model-bin/codex-code-mode-host", claude)

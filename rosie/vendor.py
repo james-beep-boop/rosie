@@ -61,6 +61,19 @@ def _claude_error(event: dict) -> str:
     return subtype[:1000] if isinstance(subtype, str) and subtype.startswith("error_") else ""
 
 
+def _codex_error(event: dict) -> str:
+    """Read Codex's error events without treating agent output as a CLI failure."""
+    kind = event.get("type")
+    if kind == "error":
+        message = event.get("message")
+    elif kind == "turn.failed":
+        error = event.get("error")
+        message = error.get("message") if isinstance(error, dict) else None
+    else:
+        return ""
+    return message.strip()[:1000] if isinstance(message, str) else ""
+
+
 def parse_review(result: dict) -> dict:
     """Reject a failed, ambiguous, or malformed Claude review."""
     review = result.get("structured_output")
@@ -106,8 +119,11 @@ class Vendors:
 
     def _command(self, binary, profile, variable, worktree, scratch, args):
         """Build the same isolation boundary for auth probes and model turns."""
+        is_codex = variable == "CODEX_HOME"
+        tmp = scratch / "tmp"
+        tmp.mkdir(exist_ok=True)
         mask = scratch / "git-mask"
-        mask.touch()
+        mask.write_text("gitdir: /rosie-git\n" if is_codex else "")
         argv = [
             "bwrap", "--unshare-all", "--unshare-user", "--share-net",
             "--die-with-parent", "--cap-drop", "ALL", "--clearenv",
@@ -117,17 +133,21 @@ class Vendors:
                      "/etc/hosts", "/etc/resolv.conf", "/etc/ssl/certs"):
             if Path(path).exists():
                 argv.extend(("--ro-bind", path, path))
-        is_codex = variable == "CODEX_HOME"
         executable = "/model-bin/codex" if is_codex else "/model-cli"
         argv.extend(("--ro-bind", str(binary), executable))
         if is_codex:
+            # Codex parses linked-worktree pointers while protecting Git paths.
+            # Give it an empty read-only target with no host repository metadata.
+            git_dir = scratch / "git-dir"
+            git_dir.mkdir(exist_ok=True)
+            argv.extend(("--ro-bind", str(git_dir), "/rosie-git"))
             # Codex resolves these executables next to its own executable path.
             for name in CODEX_HELPERS:
                 helper = binary.with_name(name)
                 if helper.is_file():
                     argv.extend(("--ro-bind", str(helper), f"/model-bin/{name}"))
         argv.extend((
-            "--bind", str(scratch), "/tmp",
+            "--bind", str(tmp), "/tmp",
             "--bind", str(profile), "/profile",
             "--bind", str(worktree), "/workspace",
             "--ro-bind", str(mask), "/workspace/.git",
@@ -181,6 +201,7 @@ class Vendors:
                 # Persist the session ID while the turn is still running.
                 events, reader_errors = [], []
                 is_claude = variable == "CLAUDE_CONFIG_DIR"
+                read_error = _claude_error if is_claude else _codex_error
                 reported_error = ""
 
                 def read_events(stream):
@@ -193,8 +214,7 @@ class Vendors:
                                 continue
                             if isinstance(event, dict):
                                 events[:] = [event]
-                                if is_claude:
-                                    reported_error = _claude_error(event) or reported_error
+                                reported_error = read_error(event) or reported_error
                                 if on_event:
                                     on_event(event)
                     except Exception as exc:
@@ -220,12 +240,15 @@ class Vendors:
                         reader.join()
                     if reader_errors:
                         raise RuntimeError("Could not record model session") from reader_errors[0]
-                    if process.returncode:
+                    if process.returncode or (not is_claude and events
+                                              and events[-1].get("type") == "turn.failed"):
                         err.seek(max(0, err.tell() - 4096))
                         stderr = err.read(4096).decode(errors="replace").strip()
                         name = "Claude" if is_claude else "Codex"
                         detail = reported_error or stderr or "the CLI returned no error details"
-                        raise RuntimeError(f"{name} CLI exited with status {process.returncode}: {detail}")
+                        failure = (f"exited with status {process.returncode}" if process.returncode
+                                   else "reported a failed turn")
+                        raise RuntimeError(f"{name} CLI {failure}: {detail}")
             return events
 
     def code(self, worktree, prompt, session, save_session):
