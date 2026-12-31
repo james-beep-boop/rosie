@@ -1,4 +1,5 @@
 import json
+import re
 import sqlite3
 import tempfile
 import unittest
@@ -10,7 +11,7 @@ from rosie.cli import Config
 from rosie.pilot import Pilot, git, worktree
 from rosie.publication import PublicationBlocked
 from rosie.readiness import CheckResult
-from rosie.sandbox import LocalCheck, LocalCheckRun
+from rosie.sandbox import Formatter, LocalCheck, LocalCheckRun
 from rosie.vendor import parse_review
 from test_publication import FakeGitHub
 
@@ -714,6 +715,40 @@ class PilotTests(unittest.TestCase):
         self.assertIn("Both panels share the timer.", self.models.review_prompts[1])
         self.remote.green.add(self.remote.branch_head)
         self.assertEqual(self.run_pilot(), (23, ()))
+
+    def test_formats_only_each_turns_changed_files_before_checks(self):
+        self.models.findings = [POLL_FINDING]
+        self.config = replace(
+            self.config, formatter=Formatter(LocalCheck("format", ("formatter",), 5),
+                                             re.compile(r"app/.+\.txt")))
+        code = self.models.code
+        selected = []
+
+        def add_initial_file(path, prompt, session, save_session):
+            result = code(path, prompt, session, save_session)
+            if session is None:
+                (path / "app/initial.txt").write_text("first turn")
+            (path / "app/description.md").write_text("outside formatter pattern")
+            return result
+
+        def format_files(path, formatter, files, *, dependencies):
+            selected.append(files)
+            for name in files:
+                p = path / name
+                p.write_text(p.read_text().strip().upper() + "\n")
+            return "", None
+
+        def check(path, sha, check):
+            self.assertIn("TURN", (path / "app/poll.txt").read_text())
+            self.assertEqual((path / "app/initial.txt").read_text(), "FIRST TURN\n")
+            self.assertEqual(len(selected), len(self.models.sessions))
+            return LocalCheckRun(CheckResult(check.name, sha, True), "passed")
+
+        self.models.code = add_initial_file
+        with patch("rosie.pilot.run_formatter", side_effect=format_files):
+            Pilot(self.config, self.remote, self.models, check).run(960)
+        self.assertEqual(selected, [("app/initial.txt", "app/poll.txt"), ("app/poll.txt",)])
+        self.assertEqual(self.models.reviews, 2)
 
     def test_failed_check_keeps_candidate_local(self):
         self.passed = False

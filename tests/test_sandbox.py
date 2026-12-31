@@ -1,3 +1,4 @@
+import re
 import subprocess
 import sys
 import tempfile
@@ -7,8 +8,10 @@ from unittest.mock import patch
 
 from rosie.sandbox import (
     CheckBoundaryError,
+    Formatter,
     LocalCheck,
     _sandbox_command,
+    run_formatter,
     run_local_check,
 )
 
@@ -47,10 +50,37 @@ class IsolatedCheckTests(unittest.TestCase):
         self.assertEqual(argv[-3:], ["--", "ls", "-a"])
         self.assertIn("/work/.git", argv)
 
+    def test_formatter_mounts_only_selected_files_writable(self):
+        formatter = Formatter(LocalCheck("format", ("prettier", "--write", "--"), 5),
+                              re.compile("tracked"))
+        with patch("rosie.sandbox._sandbox_command", wraps=_sandbox_command) as build, patch(
+                "rosie.sandbox.subprocess.Popen", side_effect=FileNotFoundError("test")):
+            _, reason = run_formatter(self.worktree, formatter, ("tracked",))
+        self.assertIn("Could not start isolated check", reason)
+        check = build.call_args.args[2]
+        self.assertEqual(check.argv[-2:], ("--", "/work/tracked"))
+        argv = _sandbox_command(*build.call_args.args, **build.call_args.kwargs)
+        writable = [argv[i + 2] for i, arg in enumerate(argv) if arg == "--bind"]
+        self.assertEqual(writable, ["/scratch", "/work", "/work/tracked"])
+        remount = argv.index("--remount-ro")
+        self.assertEqual(argv[remount + 1], "/work")
+        self.assertLess(remount, argv.index("/work/tracked"))
+
+    def test_formatter_refuses_symlinks_and_hardlinks(self):
+        formatter = Formatter(LocalCheck("format", ("prettier",), 5), re.compile("alias"))
+        alias = self.worktree / "alias"
+        alias.symlink_to(self.worktree / "tracked")
+        with self.assertRaisesRegex(CheckBoundaryError, "symlink"):
+            run_formatter(self.worktree, formatter, ("alias",))
+        alias.unlink()
+        alias.hardlink_to(self.worktree / "tracked")
+        with self.assertRaisesRegex(CheckBoundaryError, "regular file"):
+            run_formatter(self.worktree, formatter, ("alias",))
+
     def test_localhost_uses_only_read_only_loopback_records(self):
         check = LocalCheck("verify", ("test-command",), 5)
 
-        def inspect(worktree, scratch, check, dependencies):
+        def inspect(worktree, scratch, check, dependencies, *, writable_files):
             argv = _sandbox_command(worktree, scratch, check, dependencies)
             readonly = {argv[i + 2]: Path(argv[i + 1])
                         for i, arg in enumerate(argv) if arg == "--ro-bind"}
