@@ -13,6 +13,7 @@ from .github import GitHubRemote
 from .pilot import Pilot, PilotBusy
 from .preflight import preflight
 from .publication import PublicationBlocked
+from .recovery import ClaudeProject
 from .sandbox import CheckBoundaryError, LocalCheck, run_local_check
 from .vendor import Vendors
 
@@ -28,6 +29,7 @@ class Config:
     ci: tuple[str, ...]
     test_paths: tuple[str, ...]
     dependencies: tuple[tuple[Path, str], ...] = ()
+    recovery_url: str | None = None
 
 
 def load_config(path):
@@ -64,7 +66,7 @@ def load_config(path):
     config = Config(
         raw["repo"], raw.get("base", "main"), raw["approver"], local(raw["checkout"]),
         local(raw.get("state", "~/.local/state/rosie")), checks, tuple(ci),
-        tuple(raw_test_paths), dependencies,
+        tuple(raw_test_paths), dependencies, raw.get("recovery", {}).get("claude_url"),
     )
     vendor = raw["vendor"]
     runner = Vendors(
@@ -98,7 +100,9 @@ def main(argv=None):
             preflight(config, remote, vendors, check)
             print("Preflight passed. Check both accounts' quota before approving the pilot issue.")
             return 0
-        pilot = Pilot(config, remote, vendors, check)
+        recovery = (ClaudeProject(config.recovery_url)
+                    if args.command == "tick" and config.recovery_url else None)
+        pilot = Pilot(config, remote, vendors, check, recovery=recovery)
         if args.command == "tick":
             try:
                 pilot.run_next(report=partial(print, flush=True))

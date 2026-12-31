@@ -34,10 +34,10 @@ class GitHubRemote:
         self.checkout = checkout
         self.timeout = timeout
 
-    def _run(self, *args: str) -> str:
+    def _run(self, *args: str, text=True):
         result = subprocess.run(
             args, cwd=self.checkout, check=True, capture_output=True,
-            text=True, timeout=self.timeout, stdin=subprocess.DEVNULL,
+            text=text, timeout=self.timeout, stdin=subprocess.DEVNULL,
             env={**os.environ, "GIT_TERMINAL_PROMPT": "0", "GH_PROMPT_DISABLED": "1"},
         )
         return result.stdout
@@ -166,6 +166,11 @@ class GitHubRemote:
         return [issue["number"] for page in pages for issue in page
                 if issue["state"] != "closed" or issue.get("state_reason") != "completed"]
 
+    def issue_comments(self, number):
+        """Read comments including their GitHub App attribution."""
+        pages = self._api(f"issues/{number}/comments?per_page=100", "--paginate", "--slurp")
+        return [comment for page in pages for comment in page]
+
     def check_results(self, sha: str):
         """Read status contexts and check runs for precisely this commit."""
         from .readiness import CheckResult
@@ -212,6 +217,17 @@ class GitHubRemote:
             if "unknown flag: --allow-escape-sequences" not in str(exc):
                 raise
             return self._read_api(endpoint)
+
+    def workflow_artifacts(self, run_id):
+        """List all artifacts attached to one Actions run."""
+        pages = self._api(f"actions/runs/{int(run_id)}/artifacts?per_page=100",
+                          "--paginate", "--slurp")
+        return [artifact for page in pages for artifact in page["artifacts"]]
+
+    def artifact_archive(self, artifact_id):
+        """Read the ZIP for an artifact ID returned by GitHub."""
+        return self._run("gh", "api", "--hostname", "github.com",
+                         f"repos/{self.repo}/actions/artifacts/{int(artifact_id)}/zip", text=False)
 
     def mark_ready(self, candidate: Candidate, number: int) -> None:
         """Verify the head immediately around the GitHub readiness transition."""

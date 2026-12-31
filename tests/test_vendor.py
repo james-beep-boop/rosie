@@ -66,17 +66,18 @@ class VendorTests(unittest.TestCase):
             session = "01234567-89ab-cdef-0123-456789abcdef"
             saved = []
 
-            def fake_events(binary, profile, variable, worktree, args, prompt, on_event):
+            def fake_events(binary, profile, variable, worktree, args, prompt, on_event, *, evidence):
                 self.assertIn("sandbox_workspace_write.network_access=false", args)
                 self.assertIn("workspace-write", args)
                 self.assertEqual(args[-3:], ["resume", session, "-"])
                 self.assertEqual(prompt, "Task")
+                self.assertEqual(evidence, root / "evidence")
                 on_event({"type": "thread.started", "thread_id": session})
                 on_event({"type": "item.completed",
                           "item": {"type": "agent_message", "text": "Could not edit the file."}})
                 return [{"type": "turn.completed"}]
 
             with patch.object(runner, "_events", side_effect=fake_events):
-                message = runner.code(root, "Task", session, saved.append)
+                message = runner.code(root, "Task", session, saved.append, evidence=root / "evidence")
             self.assertEqual(saved, [session])
             self.assertEqual(message, "Could not edit the file.")

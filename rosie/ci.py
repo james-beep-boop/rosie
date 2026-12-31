@@ -1,6 +1,12 @@
 """Collect commit-specific GitHub Actions evidence for one CI repair."""
 
+import io
+import json
 import re
+import stat
+import tempfile
+import zipfile
+from pathlib import Path, PurePosixPath
 
 from .publication import PublicationBlocked
 
@@ -25,6 +31,11 @@ _ASSERTION = re.compile(
     r"Received(?:\s+(?:string|value))?:|[+-](?:\s|$)|❯\s)"
 )
 _MAX_FAILURES = 6
+_ARTIFACT_BYTES = 100 * 1024 * 1024
+
+
+class ActionsPending(PublicationBlocked):
+    """Job results arrived before Actions finalized the workflow attempt."""
 
 
 def strip_terminal_controls(output):
@@ -92,11 +103,14 @@ def _passed_steps(job, required):
 def failed_attempt(remote, candidate, checks):
     """Find the completed Actions attempt containing all failed required checks."""
     matches = []
-    for run in remote.workflow_runs(candidate.sha, candidate.branch, "pull_request").values():
+    runs = remote.workflow_runs(candidate.sha, candidate.branch, "pull_request").values()
+    for run in runs:
         jobs = _jobs(remote, run)
         if all(name in jobs and jobs[name]["conclusion"] == "failure" for name in checks):
             matches.append((run, jobs))
     if len(matches) != 1:
+        if not matches and any(run["status"] != "completed" for run in runs):
+            raise ActionsPending("Waiting for GitHub Actions to finalize the failed attempt")
         raise PublicationBlocked("Could not identify one completed Actions attempt for the failed draft checks")
     return matches[0]
 
@@ -150,7 +164,60 @@ def diagnose_failure(remote, candidate, base_sha, checks):
                              "expected": "The named test passes in the original CI job.",
                              "observed": "\n".join(lines)[:1800], "evidence_kind": "observed"})
     return {"failed_sha": candidate.sha, "base_sha": base_sha, "workflow_id": run["workflow_id"],
+            "run_id": run["id"], "attempt": run["run_attempt"],
+            "logs": [{"id": job["id"], "name": job["name"], "revision": "draft"}
+                     for job in jobs.values()] + [
+                         {"id": base_jobs[job["name"]]["id"], "name": job["name"], "revision": "base"}
+                         for job in failed
+                     ],
             "jobs": comparisons, "findings": findings}
+
+
+def save_ci_evidence(remote, folder: Path, diagnostic: dict) -> Path:
+    """Save full logs and available run artifacts outside the coder's writable tree."""
+    run_id, attempt = diagnostic["run_id"], diagnostic["attempt"]
+    destination = folder / f"ci-{run_id}-{attempt}"
+    if destination.is_dir():
+        return destination
+    with tempfile.TemporaryDirectory(prefix="ci-", dir=folder) as directory:
+        staged = Path(directory) / "evidence"
+        staged.mkdir()
+        logs = []
+        for log in diagnostic["logs"]:
+            path = f"{log['revision']}-{log['id']}.log"
+            (staged / path).write_text(strip_terminal_controls(remote.job_log(log["id"])),
+                                       encoding="utf-8")
+            logs.append(dict(log, file=path))
+        artifacts = []
+        remaining = _ARTIFACT_BYTES
+        for artifact in remote.workflow_artifacts(run_id):
+            entry = {key: artifact[key] for key in ("id", "name", "expired", "created_at")}
+            if not artifact["expired"] and artifact["size_in_bytes"] <= remaining:
+                subdir = f"artifact-{int(artifact['id'])}"
+                try:
+                    with zipfile.ZipFile(io.BytesIO(remote.artifact_archive(artifact["id"]))) as archive:
+                        members = archive.infolist()
+                        size = sum(member.file_size for member in members)
+                        if size <= remaining:
+                            for member in members:
+                                path = PurePosixPath(member.filename)
+                                if (path.is_absolute() or ".." in path.parts or "\\" in member.filename
+                                        or stat.S_ISLNK(member.external_attr >> 16)):
+                                    raise PublicationBlocked("Unsafe path in a CI artifact")
+                            archive.extractall(staged / subdir)
+                            remaining -= size
+                            entry["directory"] = subdir
+                except zipfile.BadZipFile:
+                    raise PublicationBlocked("GitHub returned an unreadable CI artifact") from None
+            if "directory" not in entry:
+                entry["unavailable"] = "expired" if artifact["expired"] else "size limit"
+            artifacts.append(entry)
+        (staged / "INDEX.json").write_text(json.dumps({
+            "run": run_id, "attempt": attempt, "draft": diagnostic["failed_sha"],
+            "base": diagnostic["base_sha"], "logs": logs, "run_artifacts": artifacts,
+        }, indent=2) + "\n", encoding="utf-8")
+        staged.rename(destination)
+    return destination
 
 
 def verify_jobs(remote, candidate, diagnostic):

@@ -1,11 +1,38 @@
+import io
+import json
+import tempfile
 import unittest
+import zipfile
+from pathlib import Path
 from unittest.mock import Mock
 
-from rosie.ci import diagnose_failure, parse_test_failures, verify_jobs
+from rosie.ci import diagnose_failure, parse_test_failures, save_ci_evidence, verify_jobs
 from rosie.publication import Candidate, PublicationBlocked
 
 
 class CIEvidenceTests(unittest.TestCase):
+    def test_saves_complete_logs_and_artifacts_in_one_reusable_directory(self):
+        folder = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        remote = Mock()
+        remote.job_log.return_value = "First line\n" + ("Detail\n" * 5000) + "Last line\n"
+        remote.workflow_artifacts.return_value = [
+            {"id": 41, "name": "test-results", "expired": False,
+             "created_at": "2026-12-30T00:01:00Z", "size_in_bytes": 100},
+        ]
+        bundle = io.BytesIO()
+        with zipfile.ZipFile(bundle, "w") as archive:
+            archive.writestr("test-results/report.txt", "screenshot metadata")
+        remote.artifact_archive.return_value = bundle.getvalue()
+        diagnostic = {"run_id": 7, "attempt": 2, "failed_sha": "a", "base_sha": "b",
+                      "logs": [{"id": 93, "name": "test:e2e", "revision": "draft"}]}
+        result = save_ci_evidence(remote, folder, diagnostic)
+        self.assertEqual((result / "draft-93.log").read_text(), remote.job_log.return_value)
+        self.assertEqual((result / "artifact-41/test-results/report.txt").read_text(),
+                         "screenshot metadata")
+        self.assertEqual(json.loads((result / "INDEX.json").read_text())["attempt"], 2)
+        self.assertEqual(save_ci_evidence(remote, folder, diagnostic), result)
+        remote.artifact_archive.assert_called_once_with(41)
+
     def test_parser_distinguishes_progress_retries_and_failure_assertions(self):
         log = (
             "2026-12-22T04:38:00.000Z [2/3] [chromium] › tests/e2e/poll.spec.ts:4:1 › passes\n"

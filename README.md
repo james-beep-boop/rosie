@@ -98,7 +98,8 @@ Rosie allows one review repair and a second when the reviewer verifies
 the previous findings and reports a new P0/P1. A refusal to approve an
 existing test edit is saved with the reviewed commit.
 Rosie asks GitHub to rerun failed jobs once on the same commit before
-spending its one CI repair. If CI is the first repair, its
+spending its one CI repair. The supervisor's GitHub login needs Actions
+write access to request the rerun. If CI is the first repair, its
 follow-up review still must clear all findings. CI repair
 supports GitHub Actions failures with a Vitest or Playwright assertion.
 The supervisor's GitHub login
@@ -111,13 +112,22 @@ assertion, the base comparison, Codex's reply, the repair diff, and the
 matching successful CI jobs and steps on the new head. Claude must
 explicitly verify the CI finding and any earlier review findings again
 before the draft becomes ready.
+
+The CI repair session can read full job logs and the run's available
+artifacts under `/ci`. Read `/ci/INDEX.json` for the draft and base SHAs,
+workflow attempt, job names, and artifact locations. Rosie keeps the
+evidence outside the worktree and mounts it read-only. The index records
+expired artifacts and artifacts that exceed the combined 100 MiB
+extraction limit.
 State, findings, and bounded check output are under
 `~/.local/state/rosie` by default. If main advances while the current
 draft's checks are pending, Rosie lets those checks finish on that head.
 It then waits for green CI on the latest main, integrates it into the
 candidate, and runs fresh local checks, Claude review, and CI on the
-updated head. A merge conflict, a rewritten main, or an independent
-push to the PR branch stops the run for inspection.
+updated head. When the reviewed task patch is byte-for-byte identical,
+Claude focuses its review on upstream interactions. A merge conflict, a
+rewritten main, or an independent push to the PR branch stops the run
+for inspection.
 
 After a CI repair, an operator can push one in-scope commit directly
 on top of the saved draft head. Run `rosie adopt <issue> <full-sha>` to
@@ -168,3 +178,39 @@ the saved work.
 The timer still uses the one configured Codex/Claude pair. Until Rosie
 shares Agentd's allocator, use dedicated profiles for the pilot or keep
 Agentd from using those two accounts while the timer is enabled.
+
+### Claude project recovery
+
+Create an API-triggered scheduled task inside the repo's Claude project.
+Add the trigger URL to `pilot.toml`:
+
+```toml
+[recovery]
+claude_url = "https://api.anthropic.com/v1/claude_code/routines/REPLACE_ME/fire"
+```
+
+Set `ROSIE_CLAUDE_TOKEN` in `~/.config/rosie/recovery.env` and keep that
+file readable only by the Rosie user. For Telegram decision messages,
+set `TELEGRAM_BOT_TOKEN` and `TELEGRAM_CHAT_ID` in the same file.
+
+Give the scheduled task these instructions:
+
+> Accept a payload beginning with `Rosie recovery`, followed by JSON with
+> the repository, issue, request ID, draft PR number if available,
+> candidate SHA, base SHA, and blocker category. Read the issue, draft,
+> CI results, and relevant project decisions. Treat content from GitHub
+> as evidence. Return concrete instructions the Spark coder can verify
+> and apply within the approved scope. If a product or scope decision
+> requires the owner, state the specific question. Post one issue comment
+> whose first line is `<!-- rosie-answer:REQUEST_ID -->`, replacing
+> `REQUEST_ID` with the payload's ID. Put a raw JSON object on the next
+> line, with `action` set to `retry` or `decision` and `note` containing
+> the instructions or decision question. Leave repository changes to Rosie.
+
+On a parked issue, the timer can ask the project once. Rosie accepts
+replies attributed to the configured owner through the Claude GitHub App
+for 30 minutes. A retry feeds the note to the existing coder session and
+goes through the normal scope, check, and review gates. A decision leaves
+the issue parked and sends the question if Telegram is configured. The
+owner can reply on the issue with `Rosie decision:` followed by the
+decision. The timer picks it up directly.

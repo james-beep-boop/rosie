@@ -104,7 +104,7 @@ class Vendors:
                 or Path.home().resolve() in (self.codex_home, self.claude_home)):
             raise ValueError("Use separate, dedicated profile directories for Codex and Claude")
 
-    def _command(self, binary, profile, variable, worktree, scratch, args):
+    def _command(self, binary, profile, variable, worktree, scratch, args, *, evidence=None):
         """Build the same isolation boundary for auth probes and model turns."""
         mask = scratch / "git-mask"
         mask.touch()
@@ -126,6 +126,8 @@ class Vendors:
                 helper = binary.with_name(name)
                 if helper.is_file():
                     argv.extend(("--ro-bind", str(helper), f"/model-bin/{name}"))
+        if evidence is not None:
+            argv.extend(("--ro-bind", str(evidence), "/ci"))
         argv.extend((
             "--bind", str(scratch), "/tmp",
             "--bind", str(profile), "/profile",
@@ -171,10 +173,10 @@ class Vendors:
             if not signed_in:
                 raise RuntimeError(f"{name} is not signed in with its subscription profile")
 
-    def _events(self, binary, profile, variable, worktree, args, prompt, on_event=None):
+    def _events(self, binary, profile, variable, worktree, args, prompt, on_event=None, *, evidence=None):
         with tempfile.TemporaryDirectory(prefix="rosie-model-") as temp:
             scratch = Path(temp)
-            argv = self._command(binary, profile, variable, worktree, scratch, args)
+            argv = self._command(binary, profile, variable, worktree, scratch, args, evidence=evidence)
             with tempfile.TemporaryFile() as err, tempfile.TemporaryFile() as stdin:
                 stdin.write(prompt.encode())
                 stdin.seek(0)
@@ -228,7 +230,7 @@ class Vendors:
                         raise RuntimeError(f"{name} CLI exited with status {process.returncode}: {detail}")
             return events
 
-    def code(self, worktree, prompt, session, save_session):
+    def code(self, worktree, prompt, session, save_session, *, evidence=None):
         """Start or resume a Codex turn and return its final message."""
         args = [
             "-a", "never", "-c", 'forced_login_method="chatgpt"',
@@ -253,7 +255,7 @@ class Vendors:
                     message = item["text"].strip()
 
         events = self._events(self.codex, self.codex_home, "CODEX_HOME",
-                              worktree, [*args, "-"], prompt, capture)
+                              worktree, [*args, "-"], prompt, capture, evidence=evidence)
         if not events or events[-1].get("type") != "turn.completed":
             raise RuntimeError("Codex did not complete the coding turn")
         return message

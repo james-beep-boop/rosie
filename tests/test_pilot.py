@@ -3,8 +3,9 @@ import sqlite3
 import tempfile
 import unittest
 from dataclasses import replace
+from datetime import datetime, timezone
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from rosie.cli import Config, main
 from rosie.github import GitHubUnavailable
@@ -34,6 +35,10 @@ class GitHub(FakeGitHub):
         self.jobs = {}
         self.logs = {}
         self.reruns = []
+        self.comments = []
+
+    def workflow_artifacts(self, run_id):
+        return []
 
     def issue(self, number, approver):
         if not self.approved:
@@ -43,6 +48,9 @@ class GitHub(FakeGitHub):
 
     def queued_issues(self):
         return self.queued
+
+    def issue_comments(self, number):
+        return self.comments
 
     def incomplete_dependencies(self, number):
         return self.blocked
@@ -95,10 +103,12 @@ class Models:
         self.resolutions = [{"id": "R1", "status": "resolved", "evidence": "The regression assertion passes."}]
         self.code_prompts = []
         self.review_prompts = []
+        self.evidence = []
         self.target = "app/poll.txt"
 
-    def code(self, path, prompt, session, save_session):
+    def code(self, path, prompt, session, save_session, *, evidence=None):
         self.sessions.append(session)
+        self.evidence.append(evidence)
         self.code_prompts.append(prompt)
         save_session("session-1")
         (path / self.target).write_text(f"turn {len(self.sessions)}\n")
@@ -161,13 +171,13 @@ class PilotTests(unittest.TestCase):
         self.passed = True
         self.checked = []
 
-    def pilot(self):
+    def pilot(self, *, recovery=None):
         def local(checkout, sha, check):
             self.assertEqual(git(checkout, "rev-parse", "HEAD").strip(), sha)
             self.checked.append(sha)
             return LocalCheckRun(CheckResult(check.name, sha, self.passed), "test output",
                                  None if self.passed else "failed")
-        return Pilot(self.config, self.remote, self.models, local)
+        return Pilot(self.config, self.remote, self.models, local, recovery=recovery)
 
     def run_pilot(self, **options):
         return self.pilot().run(960, **options)
@@ -230,6 +240,79 @@ class PilotTests(unittest.TestCase):
         self.remote.failed.clear()
         self.pilot().run_next(report=notices.append)
         self.assertEqual(self.models.sessions, [None])
+
+    def stopped_recovery(self):
+        recovery, notices = Mock(), []
+        with patch.object(self.models, "code", side_effect=RuntimeError("Worker stalled with private details")):
+            self.pilot(recovery=recovery).run_next(report=notices.append)
+        self.pilot(recovery=recovery).run_next(report=notices.append)
+        request = recovery.ask.call_args.args[2]
+        self.assertNotIn("private details", str(recovery.ask.call_args))
+        return recovery, notices, request
+
+    def project_reply(self, request, action, *, app="claude"):
+        timestamp = datetime.fromtimestamp(request["at"], timezone.utc).isoformat()
+        return {"user": {"login": "owner"}, "performed_via_github_app": {"slug": app},
+                "created_at": timestamp,
+                "body": f"<!-- rosie-answer:{request['id']} -->\n"
+                        + json.dumps({"action": action, "note": "Check the poll handler."})}
+
+    def test_claude_project_resumes_a_stopped_task_without_operator_input(self):
+        recovery, notices, request = self.stopped_recovery()
+        self.remote.comments = [self.project_reply(request, "retry", app="other")]
+        self.pilot(recovery=recovery).run_next(report=notices.append)
+        self.assertEqual(self.models.sessions, [])
+        self.remote.comments.append(self.project_reply(request, "retry"))
+        self.pilot(recovery=recovery).run_next(report=notices.append)
+        self.assertIn("Check the poll handler.", self.models.code_prompts[-1])
+        self.remote.green.add(self.remote.branch_head)
+        self.pilot(recovery=recovery).run_next(report=notices.append)
+        self.assertEqual(self.remote.ready, [(self.remote.branch_head, 23)])
+        recovery.ask.assert_called_once()
+        recovery.notify.assert_not_called()
+
+    def test_claude_project_decision_is_notified_once_and_leaves_task_parked(self):
+        recovery, notices, request = self.stopped_recovery()
+        self.remote.comments = [self.project_reply(request, "decision")]
+        for _ in range(2):
+            self.pilot(recovery=recovery).run_next(report=notices.append)
+        recovery.notify.assert_called_once_with("owner/repo", 960, "Check the poll handler.")
+        self.assertEqual(self.models.sessions, [])
+        self.remote.comments.append({"user": {"login": "owner"},
+                                     "created_at": datetime.now(timezone.utc).isoformat(),
+                                     "body": "Rosie decision: Keep the current polling cadence."})
+        self.pilot(recovery=recovery).run_next(report=notices.append)
+        self.assertIn("Owner decision on the issue: Keep the current polling cadence.",
+                      self.models.code_prompts[-1])
+        recovery.notify.assert_called_once()
+
+    def test_claude_project_reply_cannot_act_on_a_changed_branch(self):
+        recovery, notices, request = self.stopped_recovery()
+        self.remote.branch_head = "f" * 40
+        self.remote.comments = [self.project_reply(request, "retry")]
+        self.pilot(recovery=recovery).run_next(report=notices.append)
+        self.assertIn("#960: recovery request is stale", notices)
+        self.assertEqual(self.models.sessions, [])
+
+    def test_project_recovery_fixes_a_reviewed_draft_without_opening_another_pr(self):
+        recovery, notices = Mock(), []
+        self.config = replace(self.config, test_paths=("app/",))
+        model_review = self.models.review
+        with patch.object(self.models, "review", side_effect=lambda path, prompt: dict(
+            model_review(path, prompt), test_changes_approved=False,
+        )):
+            self.pilot(recovery=recovery).run_next(report=notices.append)
+        original = self.remote.branch_head
+        self.pilot(recovery=recovery).run_next(report=notices.append)
+        request = recovery.ask.call_args.args[2]
+        self.remote.comments = [self.project_reply(request, "retry")]
+        self.pilot(recovery=recovery).run_next(report=notices.append)
+        repaired = self.remote.branch_head
+        self.assertNotEqual(repaired, original)
+        self.assertEqual(git(self.checkout, "rev-parse", f"{repaired}^").strip(), original)
+        self.remote.green.add(repaired)
+        self.pilot(recovery=recovery).run_next(report=notices.append)
+        self.assertEqual((self.remote.creates, self.remote.ready), (1, [(repaired, 23)]))
 
     def test_reapproved_scope_widening_resumes_the_parked_candidate(self):
         self.models.target = "outside.txt"
@@ -350,6 +433,8 @@ class PilotTests(unittest.TestCase):
         self.assertEqual(self.checked, [original, head])
         self.assertEqual(self.models.sessions, [None])
         self.assertEqual(self.models.reviews, 2)
+        self.assertIn("Focus this review on whether the upstream changes",
+                      self.models.review_prompts[-1])
 
     @patch("rosie.pilot.sleep")
     def test_watch_stops_when_draft_ci_finishes_red(self, sleep):
@@ -393,6 +478,9 @@ class PilotTests(unittest.TestCase):
         self.assertEqual(self.models.reviews, 1)
         self.assertEqual(self.models.sessions, [None, "session-1"])
         handoff = self.models.code_prompts[1]
+        evidence = self.models.evidence[1]
+        self.assertIn("/ci/INDEX.json", handoff)
+        self.assertEqual((evidence / "draft-10.log").read_text(), CI_LOG)
         for item in ("tests/e2e/poll.spec.ts", "Expected: 1", "Received: 2", original, self.base):
             self.assertIn(item, handoff)
 
@@ -669,7 +757,7 @@ class PilotTests(unittest.TestCase):
         self.models.findings = [POLL_FINDING]
         code = self.models.code
 
-        def add_repair_file(path, prompt, session, save_session):
+        def add_repair_file(path, prompt, session, save_session, *, evidence=None):
             message = code(path, prompt, session, save_session)
             if session:
                 (path / "app/repair.txt").write_text("repair evidence\n")
@@ -828,7 +916,7 @@ class PilotTests(unittest.TestCase):
         self.models.findings = [POLL_FINDING]
         code = self.models.code
 
-        def invalid_reply(path, prompt, session, save_session):
+        def invalid_reply(path, prompt, session, save_session, *, evidence=None):
             message = code(path, prompt, session, save_session)
             return '{"replies":[]}' if session else message
 
@@ -842,7 +930,7 @@ class PilotTests(unittest.TestCase):
         self.models.findings = [POLL_FINDING]
         code = self.models.code
 
-        def dispute(path, prompt, session, save_session):
+        def dispute(path, prompt, session, save_session, *, evidence=None):
             if not session:
                 return code(path, prompt, session, save_session)
             return json.dumps({"replies": [
@@ -924,7 +1012,7 @@ class PilotTests(unittest.TestCase):
     def test_local_repair_cannot_change_a_test_added_in_initial_candidate(self):
         original_code = self.models.code
 
-        def code(path, prompt, session, save_session):
+        def code(path, prompt, session, save_session, *, evidence=None):
             result = original_code(path, prompt, session, save_session)
             test = path / "app/tests/poll.spec.ts"
             test.parent.mkdir(exist_ok=True)
@@ -946,7 +1034,7 @@ class PilotTests(unittest.TestCase):
     def test_empty_turn_reports_coder_message_and_allows_an_explicit_retry(self):
         original = self.models.code
 
-        def empty_turn(path, prompt, session, save_session):
+        def empty_turn(path, prompt, session, save_session, *, evidence=None):
             self.models.sessions.append(session)
             save_session("session-1")
             return "Could not edit the file."
@@ -963,7 +1051,7 @@ class PilotTests(unittest.TestCase):
         self.assertEqual(self.remote.pushes, 1)
 
     def test_retry_recovers_old_empty_turn_without_losing_the_session(self):
-        def empty_turn(path, prompt, session, save_session):
+        def empty_turn(path, prompt, session, save_session, *, evidence=None):
             save_session("session-1")
             return ""
 
