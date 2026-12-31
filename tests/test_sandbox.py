@@ -1,3 +1,4 @@
+import os
 import subprocess
 import sys
 import tempfile
@@ -47,7 +48,7 @@ class IsolatedCheckTests(unittest.TestCase):
         self.assertEqual(argv[-3:], ["--", "ls", "-a"])
         self.assertIn("/work/.git", argv)
 
-    def test_localhost_uses_only_read_only_loopback_records(self):
+    def test_sandbox_uses_its_own_read_only_host_and_user_records(self):
         check = LocalCheck("verify", ("test-command",), 5)
 
         def inspect(worktree, scratch, check, dependencies):
@@ -56,7 +57,10 @@ class IsolatedCheckTests(unittest.TestCase):
                         for i, arg in enumerate(argv) if arg == "--ro-bind"}
             self.assertEqual(readonly["/etc/hosts"].read_text(),
                              "127.0.0.1 localhost\n::1 localhost\n")
-            self.assertEqual(readonly["/etc/nsswitch.conf"].read_text(), "hosts: files\n")
+            self.assertEqual(readonly["/etc/nsswitch.conf"].read_text(),
+                             "hosts: files\npasswd: files\n")
+            self.assertEqual(readonly["/etc/passwd"].read_text(),
+                             f"rosie:x:{os.geteuid()}:{os.getegid()}::/scratch:/bin/sh\n")
             self.assertNotIn("/etc/resolv.conf", argv)
             scratch_mount = argv.index("/scratch")
             self.assertEqual(Path(argv[scratch_mount - 1]), scratch / "home")

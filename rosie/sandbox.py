@@ -66,6 +66,7 @@ def _sandbox_command(worktree: Path, scratch: Path, check: LocalCheck,
         "--bind", str(worktree), "/work",
         "--ro-bind", str(scratch / ".git-mask"), "/work/.git",
         "--ro-bind", str(scratch / "hosts"), "/etc/hosts",
+        "--ro-bind", str(scratch / "passwd"), "/etc/passwd",
         "--ro-bind", str(scratch / "nsswitch.conf"), "/etc/nsswitch.conf",
     ))
     for source, target in dependencies:
@@ -93,7 +94,12 @@ def run_local_check(worktree: Path, candidate_sha: str, check: LocalCheck, *,
         # Vite binds a local server even for unit tests. Resolve loopback names
         # from these files without exposing the host's DNS configuration.
         (scratch / "hosts").write_text("127.0.0.1 localhost\n::1 localhost\n", encoding="ascii")
-        (scratch / "nsswitch.conf").write_text("hosts: files\n", encoding="ascii")
+        # Child processes can deliberately drop HOME. Give libc a sandbox-only
+        # home entry for the UID and GID inherited by bubblewrap.
+        (scratch / "passwd").write_text(
+            f"rosie:x:{os.geteuid()}:{os.getegid()}::/scratch:/bin/sh\n", encoding="ascii",
+        )
+        (scratch / "nsswitch.conf").write_text("hosts: files\npasswd: files\n", encoding="ascii")
         with tempfile.TemporaryFile() as output:
             try:
                 with subprocess.Popen(
