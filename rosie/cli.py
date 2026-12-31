@@ -1,4 +1,4 @@
-"""Configure and invoke the one-shot Rosie pilot."""
+"""Configure and invoke Rosie."""
 
 import argparse
 import re
@@ -10,7 +10,7 @@ from functools import partial
 from pathlib import Path
 
 from .github import GitHubRemote
-from .pilot import Pilot
+from .pilot import Pilot, PilotBusy
 from .preflight import preflight
 from .publication import PublicationBlocked
 from .sandbox import CheckBoundaryError, LocalCheck, run_local_check
@@ -80,6 +80,7 @@ def main(argv=None):
     parser.add_argument("--config", type=Path, default=Path("~/.config/rosie/pilot.toml").expanduser())
     sub = parser.add_subparsers(dest="command", required=True)
     sub.add_parser("preflight", help="verify the host, login profiles, and local checks")
+    sub.add_parser("tick", help="pick up or resume one approved issue without waiting for CI")
     run = sub.add_parser("run", help="run or resume one approved pilot issue")
     run.add_argument("issue", type=int)
     run.add_argument("--watch", action="store_true", help="wait up to 90 minutes for pending CI")
@@ -98,6 +99,12 @@ def main(argv=None):
             print("Preflight passed. Check both accounts' quota before approving the pilot issue.")
             return 0
         pilot = Pilot(config, remote, vendors, check)
+        if args.command == "tick":
+            try:
+                pilot.run_next(report=partial(print, flush=True))
+            except PilotBusy as exc:
+                print(exc)
+            return 0
         if args.command == "adopt":
             pilot.adopt(args.issue, args.sha)
             print(f"Adopted {args.sha[:12]}. Run Rosie to verify the draft.")

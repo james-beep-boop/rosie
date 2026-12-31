@@ -1,8 +1,8 @@
 # Rosie
 
 Rosie runs one approved GitHub issue through Codex coding, local checks,
-Claude review, and a draft PR. The pilot is invoked manually. See
-[the design](docs/DESIGN.md) for the later daemon and scheduler.
+Claude review, and a draft PR. Run it manually or let a user timer pick up
+approved issues. See [the design](docs/DESIGN.md) for future account routing.
 
 ## Lesson3 pilot
 
@@ -129,3 +129,36 @@ terminal. Automated quota selection, reviewer-initiated test execution,
 and Telegram delivery are follow-up work.
 
 Run the local tests with `python3 -m unittest discover -s tests -v`.
+
+## Unattended pickup
+
+On the Spark, use the same `rosie` user, configuration, checkout, and
+state directory as the manual pilot. Install the virtual environment
+and timer from this checkout after preflight passes:
+
+```sh
+python3 -m venv ~/.local/share/rosie/venv
+~/.local/share/rosie/venv/bin/pip install .
+install -D -m 644 systemd/rosie.service ~/.config/systemd/user/rosie.service
+install -D -m 644 systemd/rosie.timer ~/.config/systemd/user/rosie.timer
+systemctl --user daemon-reload
+systemctl --user enable --now rosie.timer
+journalctl --user -u rosie.service -f
+```
+
+Enable lingering for the `rosie` user if its user manager should start
+at boot and run after logout. The unit uses the default
+`~/.config/rosie/pilot.toml`. For a different config, pass
+`--config /path/to/pilot.toml` before `tick` in the unit's command.
+
+Each tick picks one open issue with `rosie` and owner-applied
+`approved`, preferring existing work. Use the `rosie` label on issues
+Agentd hasn't started. The timer exits while CI is pending and resumes
+from the saved candidate on a later tick. Unmet issue dependencies are
+checked again on later ticks. A task that needs intervention is parked
+so the queue can keep moving. When the cause is resolved, use
+`rosie run <issue> --watch` to resume it. A ready PR waits for human review.
+
+The timer still uses the one configured Codex/Claude pair. Until Rosie
+shares Agentd's allocator, use dedicated profiles for the pilot or keep
+Agentd from using those two accounts while the timer is enabled.

@@ -4,7 +4,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from rosie.github import GitHubRemote
+from rosie.github import ApprovalRequired, GitHubRemote
 from rosie.publication import Candidate, PublicationBlocked
 from rosie.readiness import CheckResult, incomplete_ci
 
@@ -31,6 +31,27 @@ class GitHubRemoteTests(unittest.TestCase):
         with self.assertRaises(subprocess.CalledProcessError):
             self.remote.push(self.candidate)
         self.assertEqual(run.call_count, 1)
+
+    @patch.object(GitHubRemote, "_api")
+    def test_queue_pages_oldest_first_without_pull_requests(self, api):
+        api.return_value = [[{"number": 6}, {"number": 8, "pull_request": {}}],
+                            [{"number": 6}, {"number": 9}]]
+        self.assertEqual(self.remote.queued_issues(), [6, 9])
+        endpoint, *args = api.call_args.args
+        self.assertIn("labels=rosie%2Capproved", endpoint)
+        self.assertIn("sort=created&direction=asc", endpoint)
+        self.assertEqual(args, ["--paginate", "--slurp"])
+
+    @patch.object(GitHubRemote, "_api")
+    def test_owner_approval_through_an_app_does_not_admit_issue(self, api):
+        issue = {"state": "open", "labels": [{"name": "rosie"}, {"name": "approved"}]}
+        owner_label = {"id": 1, "event": "labeled", "label": {"name": "approved"},
+                       "actor": {"login": "owner"}}
+        app_label = {**owner_label, "id": 2, "performed_via_github_app": {"slug": "claude"}}
+        api.side_effect = [issue, [[owner_label, app_label]], issue, [[owner_label]]]
+        with self.assertRaises(ApprovalRequired):
+            self.remote.issue(7, "owner")
+        self.assertEqual(self.remote.issue(7, "owner"), issue)
 
     @patch("rosie.github.subprocess.run")
     def test_branch_lookup_ignores_prefix_matches(self, run):

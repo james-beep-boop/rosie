@@ -1,0 +1,7 @@
+[Unit]
+Description=Advance one approved Rosie issue
+
+[Service]
+Type=oneshot
+Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+ExecStart=%h/.local/share/rosie/venv/bin/rosie tick

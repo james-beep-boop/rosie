@@ -6,7 +6,8 @@ from dataclasses import replace
 from pathlib import Path
 from unittest.mock import patch
 
-from rosie.cli import Config
+from rosie.cli import Config, main
+from rosie.github import GitHubUnavailable
 from rosie.pilot import Pilot, git, worktree
 from rosie.publication import PublicationBlocked
 from rosie.readiness import CheckResult
@@ -25,6 +26,7 @@ class GitHub(FakeGitHub):
         self.ready = []
         self.blocked = []
         self.approved = True
+        self.queued = [960]
         self.runs = {}
         self.jobs = {}
         self.logs = {}
@@ -33,6 +35,9 @@ class GitHub(FakeGitHub):
         if not self.approved:
             raise PublicationBlocked("Approval withdrawn")
         return {"title": "Adjust polling", "body": "Add timer coverage.\nAllowed paths: app/"}
+
+    def queued_issues(self):
+        return self.queued
 
     def incomplete_dependencies(self, number):
         return self.blocked
@@ -158,6 +163,74 @@ class PilotTests(unittest.TestCase):
 
     def run_pilot(self, **options):
         return self.pilot().run(960, **options)
+
+    def test_ticks_resume_one_candidate_across_invocations(self):
+        notices = []
+        self.pilot().run_next(report=notices.append)
+        head = self.remote.branch_head
+        self.assertIn(f"Waiting for CI on draft PR #23 at {head[:12]}",
+                      notices[-1])
+        self.remote.queued.insert(0, 959)
+        self.remote.green.add(head)
+        self.pilot().run_next(report=notices.append)
+        self.assertEqual(self.remote.ready, [(head, 23)])
+        self.remote.queued = [960]
+        self.pilot().run_next(report=notices.append)
+        self.assertEqual(notices[-1], "No eligible Rosie issues to advance.")
+        self.assertEqual((self.remote.pushes, self.remote.creates, self.models.reviews), (1, 1, 1))
+        self.assertEqual(self.models.sessions, [None])
+
+    def test_tick_skips_dependency_wait_and_advances_next_issue(self):
+        self.remote.queued.insert(0, 959)
+        notices = []
+        with patch.object(self.remote, "incomplete_dependencies",
+                          side_effect=lambda number: [42] if number == 959 else []):
+            self.pilot().run_next(report=notices.append)
+        self.assertEqual(notices[0], "#959: Issue is blocked by 42")
+        self.assertEqual(notices[1], "#960: Codex starting initial coding")
+
+    def test_tick_parks_failed_model_until_manual_retry(self):
+        notices = []
+        with patch.object(self.models, "code", side_effect=RuntimeError("worker failed")) as code:
+            self.pilot().run_next(report=notices.append)
+            self.pilot().run_next(report=notices.append)
+            code.assert_called_once()
+        self.assertIn("worker failed", notices[-2])
+        self.assertEqual(notices[-1], "No eligible Rosie issues to advance.")
+        with patch("rosie.pilot.sleep", side_effect=KeyboardInterrupt):
+            with self.assertRaises(KeyboardInterrupt):
+                self.run_pilot(watch=True, report=notices.append)
+        self.remote.green.add(self.remote.branch_head)
+        self.pilot().run_next(report=notices.append)
+        self.assertEqual(self.remote.ready, [(self.remote.branch_head, 23)])
+        self.assertEqual(self.models.sessions, [None])
+
+    def test_transient_github_error_leaves_issue_eligible(self):
+        notices = []
+        with patch.object(self.remote, "issue", side_effect=GitHubUnavailable("retry later")):
+            self.pilot().run_next(report=notices.append)
+        self.assertEqual(notices, ["#960: retry later"])
+        self.pilot().run_next(report=notices.append)
+        self.assertEqual(self.models.sessions, [None])
+
+    def test_tick_rechecks_a_failed_base_without_parking_the_issue(self):
+        notices = []
+        self.remote.failed.add(self.base)
+        self.pilot().run_next(report=notices.append)
+        self.assertIn("CI failed on base main", notices[-1])
+        self.assertFalse(self.models.sessions)
+        self.remote.failed.clear()
+        self.pilot().run_next(report=notices.append)
+        self.assertEqual(self.models.sessions, [None])
+
+    def test_tick_does_not_admit_an_issue_while_a_manual_run_has_the_lock(self):
+        with (self.pilot()._locked_db(), patch.object(self.remote, "queued_issues") as queue,
+              patch("rosie.cli.load_config", return_value=(self.config, self.models)),
+              patch("rosie.cli.GitHubRemote", return_value=self.remote),
+              patch("builtins.print") as report):
+            self.assertEqual(main(["tick"]), 0)
+            queue.assert_not_called()
+            self.assertIn("Another Rosie pilot command", str(report.call_args.args[0]))
 
     def advance_main(self, path="upstream.txt"):
         (self.checkout / path).write_text("another change on main\n")

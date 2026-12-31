@@ -18,6 +18,14 @@ _TRANSIENT_READ = re.compile(
 )
 
 
+class ApprovalRequired(PublicationBlocked):
+    """The issue no longer qualifies for Rosie to work on it."""
+
+
+class GitHubUnavailable(PublicationBlocked):
+    """A transient read error persisted through the immediate retries."""
+
+
 class GitHubRemote:
     def __init__(self, repo: str, checkout: Path, timeout: float = 60):
         if not re.fullmatch(r"[-\w.]+/[-\w.]+", repo):
@@ -58,7 +66,8 @@ class GitHubRemote:
                 detail = " ".join(detail.split())[:300] or f"gh exited with status {exc.returncode}"
             if not transient or delay is None:
                 path = endpoint.split("?", 1)[0]
-                raise PublicationBlocked(f"GitHub read failed for {path}: {detail}")
+                error = GitHubUnavailable if transient else PublicationBlocked
+                raise error(f"GitHub read failed for {path}: {detail}")
             sleep(delay)
 
     def head(self, branch: str) -> str | None:
@@ -109,20 +118,29 @@ class GitHubRemote:
             "-f", f"body={candidate.spec}\n\nCloses #{candidate.issue}", method="POST",
         )
 
+    def queued_issues(self) -> list[int]:
+        """List potentially eligible issues, oldest first. Admission rechecks approval."""
+        query = urlencode({"state": "open", "labels": "rosie,approved", "sort": "created",
+                           "direction": "asc", "per_page": 100})
+        pages = self._api(f"issues?{query}", "--paginate", "--slurp")
+        return list(dict.fromkeys(issue["number"] for page in pages for issue in page
+                                  if "pull_request" not in issue))
+
     def issue(self, number: int, approver: str) -> dict:
         """Read an open issue approved by the configured owner."""
         issue = self._api(f"issues/{number}")
         names = {label["name"] for label in issue["labels"]}
         if issue["state"] != "open" or "pull_request" in issue or not {"rosie", "approved"} <= names:
-            raise PublicationBlocked("Issue must be open and have both rosie and approved labels")
+            raise ApprovalRequired("Issue must be open and have both rosie and approved labels")
         pages = self._api(f"issues/{number}/events?per_page=100", "--paginate", "--slurp")
         events = [event for page in pages for event in page
                   if event.get("label", {}).get("name") == "approved"
                   and event["event"] in ("labeled", "unlabeled")]
         last = max(events, key=lambda event: event["id"], default={})
         if (last.get("event") != "labeled"
-                or (last.get("actor") or {}).get("login", "").casefold() != approver.casefold()):
-            raise PublicationBlocked("The current approved label must come from the configured owner")
+                or (last.get("actor") or {}).get("login", "").casefold() != approver.casefold()
+                or last.get("performed_via_github_app")):
+            raise ApprovalRequired("The current approved label must come from the configured owner")
         return issue
 
     def incomplete_dependencies(self, number: int) -> list[int]:

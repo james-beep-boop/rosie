@@ -1,4 +1,4 @@
-"""The one-repository, manually invoked Rosie pilot."""
+"""Run and resume approved issues for one repository."""
 
 import fcntl
 import hashlib
@@ -13,6 +13,7 @@ from pathlib import Path
 from time import monotonic, sleep
 
 from .ci import diagnose_failure, parse_test_failures, strip_terminal_controls, verify_jobs
+from .github import ApprovalRequired, GitHubUnavailable
 from .handoff import coder_replies, number_findings, reconcile_review
 from .publication import Candidate, PublicationBlocked, PublicationJournal, publish
 from .readiness import CheckResult, ReviewResult, incomplete_ci, readiness_blockers
@@ -26,6 +27,18 @@ CI_WATCH_SECONDS = 90 * 60
 
 class CIWaiting(PublicationBlocked):
     """Required checks on the selected commit have not finished yet."""
+
+
+class BaseFailed(PublicationBlocked):
+    """A new tick can recheck CI after the base is fixed."""
+
+
+class DependenciesWaiting(PublicationBlocked):
+    """An issue can run once its dependencies are completed."""
+
+
+class PilotBusy(PublicationBlocked):
+    """Another process holds the pilot's state lock."""
 
 
 def git(path, *args):
@@ -90,7 +103,7 @@ def green_base(config, remote, sha):
         raise PublicationBlocked("The configured base branch is missing")
     pending, failed = incomplete_ci(config.ci, sha, remote.check_results(sha))
     if failed:
-        raise PublicationBlocked(f"CI failed on base {config.base}@{sha[:12]} ({', '.join(failed)})")
+        raise BaseFailed(f"CI failed on base {config.base}@{sha[:12]} ({', '.join(failed)})")
     if pending:
         raise CIWaiting(f"Waiting for CI on base {config.base}@{sha[:12]} ({', '.join(pending)})")
     fetch_commit(config, sha)
@@ -145,7 +158,16 @@ class Pilot:
         while True:
             try:
                 with self._locked_db() as db:
-                    return self._run(db, number, progress=report if watch else None)
+                    # A manual run is an explicit retry of a parked issue. If it fails again,
+                    # leave the issue parked until its next manual invocation.
+                    try:
+                        number_on_pr, blockers = self._run(db, number, progress=report if watch else None)
+                    except CIWaiting:
+                        self._clear_queue_block(db, number)
+                        raise
+                    if not blockers:
+                        self._clear_queue_block(db, number)
+                    return number_on_pr, blockers
             except CIWaiting as exc:
                 if not watch:
                     raise
@@ -161,13 +183,51 @@ class Pilot:
                     next_notice = now + CI_NOTICE_SECONDS
                 sleep(min(CI_POLL_SECONDS, deadline - now))
 
+    def _clear_queue_block(self, db, number):
+        if self._load(db, number).get("queue_block"):
+            self._save(number, queue_block=None)
+
+    def run_next(self, *, report=print):
+        """Advance one eligible issue without sleeping. Another tick can resume it."""
+        with self._locked_db() as db:
+            issues = self.remote.queued_issues()
+            states = {number: self._load(db, number) for number in issues}
+            # Resume work in progress before taking another issue. Keep GitHub's
+            # creation order for issues at the same priority.
+            for number in sorted(issues, key=lambda number: "spec" not in states[number]):
+                state = states[number]
+                if state.get("verified_sha") or state.get("queue_block"):
+                    continue
+                try:
+                    pr, blockers = self._run(db, number, progress=report)
+                except (ApprovalRequired, DependenciesWaiting) as exc:
+                    report(f"#{number}: {exc}")
+                    continue
+                except (CIWaiting, BaseFailed, GitHubUnavailable) as exc:
+                    report(f"#{number}: {exc}")
+                    return
+                except (RuntimeError, OSError, ValueError, subprocess.SubprocessError) as exc:
+                    self._park_issue(number, str(exc), report)
+                    return
+                if blockers:
+                    self._park_issue(number, "\n".join(blockers), report)
+                else:
+                    report(f"Ready for human review: https://github.com/{self.cfg.repo}/pull/{pr}")
+                return
+            report("No eligible Rosie issues to advance.")
+
+    def _park_issue(self, number, reason, report):
+        reason = reason or "The run ended without an error message."
+        self._save(number, queue_block=reason)
+        report(f"#{number}: stopped and needs attention.\n{reason}")
+
     @contextmanager
     def _locked_db(self):
         with (self.cfg.state / "pilot.lock").open("a") as lock:
             try:
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError as exc:
-                raise PublicationBlocked("Another Rosie pilot command is running") from exc
+                raise PilotBusy("Another Rosie pilot command is running") from exc
             db = sqlite3.connect(self.db_path)
             try:
                 with db:
@@ -206,7 +266,7 @@ class Pilot:
         issue = self.remote.issue(number, self.cfg.approver)
         dependencies = self.remote.incomplete_dependencies(number)
         if dependencies:
-            raise PublicationBlocked(f"Issue is blocked by {', '.join(map(str, dependencies))}")
+            raise DependenciesWaiting(f"Issue is blocked by {', '.join(map(str, dependencies))}")
         spec = issue.get("body") or ""
         paths = allowed_paths(spec)
         state = self._load(db, number)
@@ -214,7 +274,7 @@ class Pilot:
         folder = self.cfg.state / "worktrees" / f"{key}-{number}"
         folder.mkdir(mode=0o700, parents=True, exist_ok=True)
         coder = folder / "coder"
-        if not state:
+        if "spec" not in state:
             current_base = self.remote.head(self.cfg.base)
             green_base(self.cfg, self.remote, current_base)
             self._save(number, base=current_base, spec=spec, title=issue["title"])
@@ -391,6 +451,8 @@ class Pilot:
             if failed and not pending and not findings and not ci_failure and pr.draft:
                 try:
                     diagnostic = diagnose_failure(self.remote, candidate, base, failed)
+                except GitHubUnavailable:
+                    raise
                 except PublicationBlocked as exc:
                     ci_blocker = str(exc)
                 else:
